@@ -32,7 +32,6 @@ public class ScrollingGuideRunner : IDisposable
 {
     private const string FiraCodeFontKey = "FiraCode";
     private const string FpsTextureKey = "fps";
-    private const string GuideTextureKey = "guide";
 
     // The number of pixels of background color above the time bar.
     private const int TimeBarTopBand = 2;
@@ -68,7 +67,8 @@ public class ScrollingGuideRunner : IDisposable
     private FullscreenMode _currentFullscreenMode;
     private long _lastLinesLoggedCount = -1;
     private int _logLineCount;
-    private bool _regenerateGuideTexture = true;
+
+    // The distance in scaled pixels from the top of the first row in the queue to the top of the guide.
     private int _guideYSrcRectOffset;
 
     private bool _highDpi = true;
@@ -76,7 +76,7 @@ public class ScrollingGuideRunner : IDisposable
     // Listings from the loader that do not have a row texture yet.
     private readonly Queue<IListing> _pendingListings = new();
 
-    // Row textures made ahead of time, one per frame, for the next regeneration of the guide texture.
+    // Row textures made ahead of time, one per frame, before the guide needs them.
     private readonly Queue<GuideRow> _readyRowsQueue = new();
 
     // The part of a scaled pixel that the scroll moved, but did not show yet.
@@ -301,9 +301,9 @@ public class ScrollingGuideRunner : IDisposable
                     case SDL.Keycode.D:
                         if (!_rowsTextureQueue.TryDequeue(out var removedRow))
                             break;
+                        _guideYSrcRectOffset = Math.Max(0, _guideYSrcRectOffset - removedRow.Height);
                         removedRow.Dispose();
                         _logger.LogInformation("Destroying current first row texture");
-                        FillRowTexturesQueue();
                         break;
                     case SDL.Keycode.F:
                         _fullscreen = !_fullscreen;
@@ -370,7 +370,6 @@ public class ScrollingGuideRunner : IDisposable
 
         _esquireGuideThemeProvider.ClearCachedTextures();
         _guideYSrcRectOffset = 0;
-        _regenerateGuideTexture = true;
     }
 
     private int GetQueueHeight()
@@ -383,59 +382,20 @@ public class ScrollingGuideRunner : IDisposable
         var theme = _esquireGuideThemeProvider;
         var scale = Configuration.Scale;
 
-        // Draw to textures before the first draw to the window in this frame. After a draw to the
-        // window, a change of render target waits for the next display refresh (with vsync).
-        PrepareNextRow();
-
-        if (_regenerateGuideTexture)
-        {
-            _regenerateGuideTexture = false;
-            _textureManager.PurgeTexture(GuideTextureKey);
-        }
-
-        var guideTexture = _textureManager[GuideTextureKey];
-        if (guideTexture == null)
-        {
-            guideTexture = new Texture(_renderer,
-                theme.DefaultWindowWidth,
-                theme.StandardRowHeight + theme.GuideHeight + (_guideYSrcRectOffset / scale));
-            _textureManager[GuideTextureKey] = guideTexture;
-
-            FillRowTexturesQueue();
-
-            using (_ = new RenderingTarget(_renderer, guideTexture))
-            {
-                _ = InternalSDL3.SetRenderDrawColor(_renderer, theme.DefaultGuideBackground);
-                _ = SDL.RenderClear(_renderer);
-
-                var y = 0f;
-
-                foreach (var row in _rowsTextureQueue)
-                {
-                    var rowDstFRect = new SDL.FRect
-                    {
-                        X = (guideTexture.Size.w - row.Texture.Size.w) / 2,
-                        Y = y,
-                        W = row.Texture.Size.w,
-                        H = row.Height
-                    };
-
-                    _ = SDL.RenderTexture(_renderer, row.Texture.SdlTexture, IntPtr.Zero, rowDstFRect);
-
-                    y += row.Height;
-                }
-            }
-        }
-
-        _ = SDL.SetRenderTarget(_renderer, IntPtr.Zero);
-        _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Black0);
-        _ = SDL.RenderClear(_renderer);
-
         // The guide is at the bottom of the screen. The time bar is above it, with a small gap.
         var screenWidth = theme.DefaultWindowWidth * scale;
         var guideHeight = theme.GuideHeight * scale;
         var guideY = Configuration.Y + Configuration.RenderedHeight - guideHeight;
         var timeBarY = guideY - (theme.TimeBarHeight + theme.TimeBarGap) * scale;
+
+        // Draw to textures before the first draw to the window in this frame. After a draw to the
+        // window, a change of render target waits for the next display refresh (with vsync).
+        FillRowQueue(guideHeight);
+        PrepareNextRow();
+
+        _ = SDL.SetRenderTarget(_renderer, IntPtr.Zero);
+        _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Black0);
+        _ = SDL.RenderClear(_renderer);
 
         // ESQ fills the area of the guide, and a band above the time bar, with the background color.
         _ = InternalSDL3.SetRenderDrawColor(_renderer, theme.DefaultGuideBackground);
@@ -448,53 +408,17 @@ public class ScrollingGuideRunner : IDisposable
         };
         _ = SDL.RenderFillRect(_renderer, backgroundRect);
 
-        var srcRect = new SDL.FRect
-        {
-            X = 0,
-            Y = _guideYSrcRectOffset,
-            W = guideTexture.Size.w,
-            H = guideHeight
-        };
-
-        var guideDstFRect = new SDL.FRect
-        {
-            X = Configuration.X,
-            Y = guideY,
-            W = guideTexture.Size.w,
-            H = guideHeight
-        };
-
-        _ = SDL.RenderTexture(_renderer, guideTexture.SdlTexture, srcRect, guideDstFRect);
+        DrawRows(guideY, guideHeight, screenWidth);
 
         var scrollStep = GetScrollStep();
         var rowsBelow = GetQueueHeight() - (_guideYSrcRectOffset + guideHeight);
 
+        // When no rows are below the guide, the scroll waits for the loader to supply more listings.
         if (rowsBelow > 0)
-        {
             ScrollBy(Math.Min(scrollStep, rowsBelow));
-        }
-        else if (HasListingsAvailable())
-        {
-            // The rows ran out, and new listings are available. Put them in the guide texture.
-            _regenerateGuideTexture = true;
-        }
 
         UpdateTimeBarRoll();
-
-        // Determine if the offset pushes us to the bottom of the guide texture.
-        if (_guideYSrcRectOffset + guideHeight > guideTexture.Size.h)
-        {
-            // While the first texture's height is less than the y offset, purge and recalculate the y offset.
-            while (_rowsTextureQueue.Any() && _rowsTextureQueue.First().Height <= _guideYSrcRectOffset)
-            {
-                _logger.LogDebug("Guide adjustment: removing row texture");
-
-                using var first = _rowsTextureQueue.Dequeue();
-                _guideYSrcRectOffset -= first.Height;
-            }
-
-            _regenerateGuideTexture = true;
-        }
+        RemoveRowsAboveGuide();
 
         var now = Clock.Now;
         var timeBarX = Configuration.X + (screenWidth - theme.GridWidth * scale) / 2f;
@@ -618,9 +542,6 @@ public class ScrollingGuideRunner : IDisposable
         }
     }
 
-    private bool HasListingsAvailable() =>
-        _readyRowsQueue.Count > 0 || _pendingListings.Count > 0 || _listingsLoader?.HasResult == true;
-
     private bool TryGetNextListing(out IListing listing)
     {
         if (_pendingListings.Count == 0 && _listingsLoader != null && _listingsLoader.TryTake(out var listings))
@@ -671,8 +592,8 @@ public class ScrollingGuideRunner : IDisposable
         }
     }
 
-    // Make one row texture per frame ahead of time, so that the regeneration of the guide texture
-    // does not have to make many rows in one frame.
+    // Make one row texture per frame ahead of time, so that a frame seldom has to make a row
+    // that the guide needs at once.
     private void PrepareNextRow()
     {
         if (_readyRowsQueue.Count >= ReadyRowsTarget)
@@ -683,21 +604,73 @@ public class ScrollingGuideRunner : IDisposable
             _readyRowsQueue.Enqueue(row);
     }
 
-    private void FillRowTexturesQueue()
+    // Add rows to the queue until they fill the guide, plus one row below it for the scroll.
+    // Use the rows that were made ahead of time first.
+    private void FillRowQueue(int guideHeight)
     {
-        var guideTexture = _textureManager[GuideTextureKey];
-        if (guideTexture == null)
-            return;
+        var neededHeight = _guideYSrcRectOffset + guideHeight +
+                           _esquireGuideThemeProvider.StandardRowHeight * Configuration.Scale;
 
-        // Fill the guide texture. If no rows are available, stop. The guide stops scrolling
-        // until the loader has more listings.
-        while (GetQueueHeight() < guideTexture.Size.h)
+        while (GetQueueHeight() < neededHeight)
         {
             var row = _readyRowsQueue.TryDequeue(out var readyRow) ? readyRow : TryGenerateNextRow();
             if (row == null)
                 break;
 
             _rowsTextureQueue.Enqueue(row);
+        }
+    }
+
+    // Draw the visible part of each row directly to the window.
+    private void DrawRows(float guideY, int guideHeight, int screenWidth)
+    {
+        var rowTop = -_guideYSrcRectOffset;
+
+        foreach (var row in _rowsTextureQueue)
+        {
+            if (rowTop >= guideHeight)
+                break;
+
+            var rowBottom = rowTop + row.Height;
+            if (rowBottom > 0)
+            {
+                var visibleTop = Math.Max(rowTop, 0);
+                var visibleBottom = Math.Min(rowBottom, guideHeight);
+                var width = row.Texture.Size.w;
+
+                var srcRect = new SDL.FRect
+                {
+                    X = 0,
+                    Y = visibleTop - rowTop,
+                    W = width,
+                    H = visibleBottom - visibleTop
+                };
+
+                var dstRect = new SDL.FRect
+                {
+                    X = Configuration.X + (screenWidth - width) / 2,
+                    Y = guideY + visibleTop,
+                    W = width,
+                    H = visibleBottom - visibleTop
+                };
+
+                _ = SDL.RenderTexture(_renderer, row.Texture.SdlTexture, srcRect, dstRect);
+            }
+
+            rowTop = rowBottom;
+        }
+    }
+
+    // Remove the rows that moved fully above the guide.
+    private void RemoveRowsAboveGuide()
+    {
+        while (_rowsTextureQueue.TryPeek(out var first) && first.Height <= _guideYSrcRectOffset)
+        {
+            _logger.LogDebug("Guide adjustment: removing row texture");
+
+            _rowsTextureQueue.Dequeue();
+            _guideYSrcRectOffset -= first.Height;
+            first.Dispose();
         }
     }
 
