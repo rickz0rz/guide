@@ -13,31 +13,35 @@ using SDL3;
 
 namespace Guide;
 
-// Clean up the amount of texture generation going on. That stuff kills performance.
-// Make multiple providers (guide logo, copyright, "sbs", now playing on plex, etc.)
-// How do we orchestrate said providers?
-// Mark textures dirty? (Time)
-// How do I manage caching of guide entries? Do I just regenerate the textures every time the guide time will roll-over?
-// If so, can we do something to make it so we can procedurally create the textures instead of doing them all in one-shot to make the delay less obvious?
-// At any given time, we need enough guide elements to render the whole screen filled. The guide is presented by being shifted down (or up?) a specific amount.
-// Don't rerender every element if they have not changed.
-// Allow listings provider to cache listings if they're not updated and silently update them in the background
-//     if they need to be...? Maybe have it on a timer and do it async.
-// yank esq specific code out of guide.cs
-// https://github.com/sabdul-khabir/SDL3_gfx/tree/master use this to draw arrows?
-// Some shows starting at 5 minutes to aren't getting pushed into the right boundary
-// "Top content provider" ... provides images or videos, and a runtime (if necessary) to be rendered above the guide.
+// Open ideas:
+// - Add more listings providers (the guide logo, the copyright, "sbs", now playing on Plex) and a way
+//   to put their listings in order.
+// - Add a "top content provider" that supplies images or videos (with a run time) above the guide.
+// - Move the ESQ-specific code out of this class.
 
+// Scrolls the rows of the guide below the time bar. Each frame:
+// 1. Make the textures that the frame needs (rows, clock, labels, overlays).
+// 2. Draw the background, the visible rows, the time bar and the overlays to the window.
+// 3. Move the scroll and the time bar roll for the next frame.
 public class ScrollingGuideRunner : IDisposable
 {
     private const string FiraCodeFontKey = "FiraCode";
-    private const string FpsTextureKey = "fps";
+
+    // The log overlay (L key) starts this number of lines above the bottom of the window.
+    private const int LogOverlayLines = 50;
 
     // The number of pixels of background color above the time bar.
     private const int TimeBarTopBand = 2;
 
     // At 60 Hz a frame has about 16.7 ms. Log a frame that takes much longer.
     private const int SlowFrameMilliseconds = 50;
+
+    // The frame time with the 30 FPS limit (T key).
+    private const int ThirtyFpsFrameMilliseconds = 33;
+
+    // The FPS overlay shows the average of this number of frames, and changes every 30 frames.
+    private const int FpsAverageFrames = 10;
+    private const int FpsUpdateFrames = 30;
 
     // Start the next load of the listings when this number of listings (or fewer) remain.
     private const int ListingsLoadThreshold = 5;
@@ -48,14 +52,17 @@ public class ScrollingGuideRunner : IDisposable
     private readonly ILogger _logger;
     private readonly RunnerOptions _options;
     private readonly Stopwatch _runTime = new();
-    private readonly TextureManager _textureManager;
     private readonly FontManager _fontManager;
-    private readonly IGuideThemeProvider _esquireGuideThemeProvider;
+    private readonly IGuideThemeProvider _theme;
     private readonly ContainedLineLogger _containedLineLogger;
-    private readonly List<int> _frameTimes;
-    private readonly Queue<GuideRow> _rowsTextureQueue = new();
 
-    private int _updateFPSFrameCounter;
+    // The durations of the most recent frames, in milliseconds, for the FPS overlay.
+    private readonly Queue<double> _frameTimes = new();
+
+    // The rows in the guide, from the top. The first row can be partly above the guide.
+    private readonly Queue<GuideRow> _rows = new();
+
+    private int _fpsUpdateCountdown;
     private IntPtr _window;
     private IntPtr _renderer;
     private bool _running;
@@ -66,18 +73,17 @@ public class ScrollingGuideRunner : IDisposable
     private bool _thirtyFpsLimit;
     private FullscreenMode _currentFullscreenMode;
     private long _lastLinesLoggedCount = -1;
-    private int _logLineCount;
+    private readonly List<Texture> _logTextures = [];
+    private Texture? _fpsTexture;
 
     // The distance in scaled pixels from the top of the first row in the queue to the top of the guide.
-    private int _guideYSrcRectOffset;
-
-    private bool _highDpi = true;
+    private int _scrollOffset;
 
     // Listings from the loader that do not have a row texture yet.
     private readonly Queue<IListing> _pendingListings = new();
 
     // Row textures made ahead of time, one per frame, before the guide needs them.
-    private readonly Queue<GuideRow> _readyRowsQueue = new();
+    private readonly Queue<GuideRow> _readyRows = new();
 
     // The part of a scaled pixel that the scroll moved, but did not show yet.
     private double _scrollRemainder;
@@ -91,6 +97,7 @@ public class ScrollingGuideRunner : IDisposable
     private DateTime? _timeBarLabelsStartTime;
     private DateTime? _incomingHeaderStartTime;
     private float _timeBarRollProgress;
+    private readonly HashSet<DateTime> _labelsStartTimes = [];
 
     private ListingsLoader? _listingsLoader;
 
@@ -106,11 +113,9 @@ public class ScrollingGuideRunner : IDisposable
         _ = TTF.Init();
 
         _logger = logger;
-        _textureManager = new TextureManager(logger);
         _fontManager = new FontManager(logger);
-        _esquireGuideThemeProvider = new EsquireGuideThemeProvider(_logger);
-        _currentFullscreenMode = _esquireGuideThemeProvider.DefaultFullscreenMode;
-        _frameTimes = [];
+        _theme = new EsquireGuideThemeProvider(_logger);
+        _currentFullscreenMode = _theme.DefaultFullscreenMode;
         _containedLineLogger = ContainedLineLoggerProvider.Logger;
     }
 
@@ -121,41 +126,35 @@ public class ScrollingGuideRunner : IDisposable
         var stopWatch = new Stopwatch();
         while (_running)
         {
-            stopWatch.Start();
+            stopWatch.Restart();
 
             PollEvents();
             Render();
 
             if (_thirtyFpsLimit)
             {
-                var delay = 33 - stopWatch.Elapsed.Milliseconds;
+                var delay = ThirtyFpsFrameMilliseconds - (int)stopWatch.Elapsed.TotalMilliseconds;
                 if (delay > 0)
                     Thread.Sleep(delay);
             }
 
-            stopWatch.Stop();
+            var frameMilliseconds = stopWatch.Elapsed.TotalMilliseconds;
+            if (frameMilliseconds > SlowFrameMilliseconds)
+                _logger.LogWarning("Slow frame: {Milliseconds:0} ms at {Seconds:0.00} s", frameMilliseconds,
+                    _runTime.Elapsed.TotalSeconds);
 
-            if (stopWatch.ElapsedMilliseconds > SlowFrameMilliseconds)
-                _logger.LogWarning("Slow frame: {Milliseconds} ms at {Seconds:0.00} s", stopWatch.ElapsedMilliseconds, _runTime.Elapsed.TotalSeconds);
-
-            while (_frameTimes.Count >= 10)
-            {
-                _frameTimes.RemoveAt(0);
-            }
-            _frameTimes.Add(stopWatch.Elapsed.Milliseconds);
-
-            stopWatch.Reset();
+            if (_frameTimes.Count >= FpsAverageFrames)
+                _frameTimes.Dequeue();
+            _frameTimes.Enqueue(frameMilliseconds);
         }
     }
 
     private void Setup()
     {
         _window = SDL.CreateWindow("Guide",
-            _esquireGuideThemeProvider.DefaultWindowWidth,
-            _esquireGuideThemeProvider.DefaultWindowHeight,
-            _highDpi
-                ? SDL.WindowFlags.HighPixelDensity | SDL.WindowFlags.InputFocus
-                : SDL.WindowFlags.InputFocus);
+            _theme.DefaultWindowWidth,
+            _theme.DefaultWindowHeight,
+            SDL.WindowFlags.HighPixelDensity | SDL.WindowFlags.InputFocus);
 
         if (_window == IntPtr.Zero)
         {
@@ -163,14 +162,14 @@ public class ScrollingGuideRunner : IDisposable
         }
 
         _renderer = SDL.CreateRenderer(_window, "");
-        _ = SDL.SetRenderDrawBlendMode(_renderer, SDL.BlendMode.Blend);
-
         if (_renderer == IntPtr.Zero)
         {
             throw new Exception($"There was an issue creating the renderer. {SDL.GetError()}");
         }
 
-        _esquireGuideThemeProvider.SetRenderer(_renderer);
+        _ = SDL.SetRenderDrawBlendMode(_renderer, SDL.BlendMode.Blend);
+
+        _theme.SetRenderer(_renderer);
 
         if (_options.StartTime.HasValue)
             Clock.Offset = _options.StartTime.Value - DateTime.Now;
@@ -213,8 +212,8 @@ public class ScrollingGuideRunner : IDisposable
         Configuration.WindowHeight = windowHeightPixels;
         _logger.LogInformation(@"[Window] Window Size: {Width} x {Height}", windowWidthPixels, windowHeightPixels);
 
-        var rawWidthScale = (float)windowWidthPixels / _esquireGuideThemeProvider.DefaultWindowWidth;
-        var rawHeightScale = (float)windowHeightPixels / _esquireGuideThemeProvider.DefaultWindowHeight;
+        var rawWidthScale = (float)windowWidthPixels / _theme.DefaultWindowWidth;
+        var rawHeightScale = (float)windowHeightPixels / _theme.DefaultWindowHeight;
         _logger.LogInformation(@"[Window] Scales: {Width} x {Height}", rawWidthScale, rawHeightScale);
 
         var smallerScale = rawWidthScale > rawHeightScale ? rawHeightScale : rawWidthScale;
@@ -226,8 +225,8 @@ public class ScrollingGuideRunner : IDisposable
             case FullscreenMode.Letterbox:
                 _logger.LogInformation($"Using fullscreen mode: {FullscreenMode.Letterbox}");
 
-                Configuration.DrawableWidth = Configuration.Scale * _esquireGuideThemeProvider.DefaultWindowWidth;
-                Configuration.DrawableHeight = Configuration.Scale * _esquireGuideThemeProvider.DefaultWindowHeight;
+                Configuration.DrawableWidth = Configuration.Scale * _theme.DefaultWindowWidth;
+                Configuration.DrawableHeight = Configuration.Scale * _theme.DefaultWindowHeight;
                 _logger.LogInformation(@"[Window] Drawable Size: {Width} x {Height}", Configuration.DrawableWidth,
                     Configuration.DrawableHeight);
 
@@ -241,13 +240,13 @@ public class ScrollingGuideRunner : IDisposable
             case FullscreenMode.ZoomedFill:
                 _logger.LogInformation($"Using fullscreen mode: {FullscreenMode.ZoomedFill}");
 
-                Configuration.DrawableWidth = Configuration.Scale * _esquireGuideThemeProvider.DefaultWindowWidth;
-                Configuration.DrawableHeight = Configuration.Scale * _esquireGuideThemeProvider.DefaultWindowHeight;
+                Configuration.DrawableWidth = Configuration.Scale * _theme.DefaultWindowWidth;
+                Configuration.DrawableHeight = Configuration.Scale * _theme.DefaultWindowHeight;
                 _logger.LogInformation(@"[Window] Drawable Size: {Width} x {Height}", Configuration.DrawableWidth,
                     Configuration.DrawableHeight);
 
-                Configuration.RenderedWidth = (int)(smallerScale * _esquireGuideThemeProvider.DefaultWindowWidth);
-                Configuration.RenderedHeight = (int)(smallerScale * _esquireGuideThemeProvider.DefaultWindowHeight);
+                Configuration.RenderedWidth = (int)(smallerScale * _theme.DefaultWindowWidth);
+                Configuration.RenderedHeight = (int)(smallerScale * _theme.DefaultWindowHeight);
                 _logger.LogInformation(@"[Window] Rendered: {Width} x {Height}", Configuration.RenderedWidth, Configuration.RenderedHeight);
 
                 Configuration.X = (windowWidthPixels - Configuration.RenderedWidth) / 2;
@@ -299,9 +298,9 @@ public class ScrollingGuideRunner : IDisposable
                 switch (sdlEvent.Key.Key)
                 {
                     case SDL.Keycode.D:
-                        if (!_rowsTextureQueue.TryDequeue(out var removedRow))
+                        if (!_rows.TryDequeue(out var removedRow))
                             break;
-                        _guideYSrcRectOffset = Math.Max(0, _guideYSrcRectOffset - removedRow.Height);
+                        _scrollOffset = Math.Max(0, _scrollOffset - removedRow.Height);
                         removedRow.Dispose();
                         _logger.LogInformation("Destroying current first row texture");
                         break;
@@ -362,56 +361,79 @@ public class ScrollingGuideRunner : IDisposable
     // The guide starts again at the next listing.
     private void ResetGuideTextures()
     {
-        while (_rowsTextureQueue.TryDequeue(out var row))
+        while (_rows.TryDequeue(out var row))
             row.Dispose();
 
-        while (_readyRowsQueue.TryDequeue(out var row))
+        while (_readyRows.TryDequeue(out var row))
             row.Dispose();
 
-        _esquireGuideThemeProvider.ClearCachedTextures();
-        _guideYSrcRectOffset = 0;
+        _theme.ClearCachedTextures();
+        _scrollOffset = 0;
+
+        // Make the overlay textures again at the new scale.
+        _lastLinesLoggedCount = -1;
+        _fpsUpdateCountdown = 0;
     }
 
     private int GetQueueHeight()
     {
-        return _rowsTextureQueue.Sum(row => row.Height);
+        return _rows.Sum(row => row.Height);
     }
 
     private void Render()
     {
-        var theme = _esquireGuideThemeProvider;
         var scale = Configuration.Scale;
 
         // The guide is at the bottom of the screen. The time bar is above it, with a small gap.
-        var screenWidth = theme.DefaultWindowWidth * scale;
-        var guideHeight = theme.GuideHeight * scale;
+        var screenWidth = _theme.DefaultWindowWidth * scale;
+        var guideHeight = _theme.GuideHeight * scale;
         var guideY = Configuration.Y + Configuration.RenderedHeight - guideHeight;
-        var timeBarY = guideY - (theme.TimeBarHeight + theme.TimeBarGap) * scale;
+        var timeBarY = guideY - (_theme.TimeBarHeight + _theme.TimeBarGap) * scale;
+        var timeBarX = Configuration.X + (screenWidth - _theme.GridWidth * scale) / 2f;
+
+        // Use one time for all of the frame, so that the clock and the labels agree.
+        var now = Clock.Now;
 
         // Draw to textures before the first draw to the window in this frame. After a draw to the
         // window, a change of render target waits for the next display refresh (with vsync).
         FillRowQueue(guideHeight);
         PrepareNextRow();
+        PrepareTimeBar(now);
+        if (_showLogs) UpdateLogTextures();
+        if (_showFps) UpdateFpsTexture();
+
+        UpdateScroll(guideHeight);
 
         _ = SDL.SetRenderTarget(_renderer, IntPtr.Zero);
         _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Black0);
         _ = SDL.RenderClear(_renderer);
 
         // ESQ fills the area of the guide, and a band above the time bar, with the background color.
-        _ = InternalSDL3.SetRenderDrawColor(_renderer, theme.DefaultGuideBackground);
-        var backgroundRect = new SDL.FRect
+        var backgroundTop = timeBarY - TimeBarTopBand * scale;
+        _ = InternalSDL3.SetRenderDrawColor(_renderer, _theme.DefaultGuideBackground);
+        _ = SDL.RenderFillRect(_renderer, new SDL.FRect
         {
-            X = Configuration.X,
-            Y = timeBarY - TimeBarTopBand * scale,
-            W = screenWidth,
-            H = guideY + guideHeight - (timeBarY - TimeBarTopBand * scale)
-        };
-        _ = SDL.RenderFillRect(_renderer, backgroundRect);
+            X = Configuration.X, Y = backgroundTop, W = screenWidth, H = guideY + guideHeight - backgroundTop
+        });
 
         DrawRows(guideY, guideHeight, screenWidth);
+        _theme.DrawTimeBar(timeBarX, timeBarY, _timeBarLabelsStartTime!.Value, _incomingHeaderStartTime,
+            _timeBarRollProgress);
 
+        if (_showLogs) DrawLogs();
+        if (_showFps) DrawFps();
+
+        SaveScheduledScreenshot();
+
+        _ = SDL.RenderPresent(_renderer);
+    }
+
+    // Move the scroll by the time since the last frame, then update the time bar roll and remove
+    // the rows that moved above the guide.
+    private void UpdateScroll(int guideHeight)
+    {
         var scrollStep = GetScrollStep();
-        var rowsBelow = GetQueueHeight() - (_guideYSrcRectOffset + guideHeight);
+        var rowsBelow = GetQueueHeight() - (_scrollOffset + guideHeight);
 
         // When no rows are below the guide, the scroll waits for the loader to supply more listings.
         if (rowsBelow > 0)
@@ -419,36 +441,45 @@ public class ScrollingGuideRunner : IDisposable
 
         UpdateTimeBarRoll();
         RemoveRowsAboveGuide();
+    }
 
-        var now = Clock.Now;
-        var timeBarX = Configuration.X + (screenWidth - theme.GridWidth * scale) / 2f;
-        _timeBarLabelsStartTime ??= Time.ClampToNextHalfHourIfTenMinutesAway(now);
-        theme.DrawTimeBar(timeBarX, timeBarY, now, _timeBarLabelsStartTime.Value, _incomingHeaderStartTime,
-            _timeBarRollProgress);
+    // Save the screenshots that the command line options ask for, then stop the guide after the last one.
+    private void SaveScheduledScreenshot()
+    {
+        if (_options.ScreenshotPath == null || _runTime.Elapsed.TotalSeconds < _nextScreenshotSeconds)
+            return;
 
-        if (_showLogs) RenderLogs();
-        if (_showFps) RenderFps();
-
-        if (_options.ScreenshotPath != null && _runTime.Elapsed.TotalSeconds >= _nextScreenshotSeconds)
+        if (_options.ScreenshotCount <= 1)
         {
-            if (_options.ScreenshotCount <= 1)
-            {
-                SaveScreenshot(_options.ScreenshotPath);
-                _running = false;
-            }
-            else
-            {
-                // Save a series: name-000.png, name-001.png, and so on.
-                var path = Path.Combine(Path.GetDirectoryName(_options.ScreenshotPath) ?? ".",
-                    $"{Path.GetFileNameWithoutExtension(_options.ScreenshotPath)}-{_screenshotIndex:000}.png");
-                SaveScreenshot(path);
-                _screenshotIndex++;
-                _nextScreenshotSeconds += _options.ScreenshotIntervalSeconds;
-                _running = _screenshotIndex < _options.ScreenshotCount;
-            }
+            SaveScreenshot(_options.ScreenshotPath);
+            _running = false;
+            return;
         }
 
-        _ = SDL.RenderPresent(_renderer);
+        // Save a series: name-000.png, name-001.png, and so on.
+        var path = Path.Combine(Path.GetDirectoryName(_options.ScreenshotPath) ?? ".",
+            $"{Path.GetFileNameWithoutExtension(_options.ScreenshotPath)}-{_screenshotIndex:000}.png");
+        SaveScreenshot(path);
+        _screenshotIndex++;
+        _nextScreenshotSeconds += _options.ScreenshotIntervalSeconds;
+        _running = _screenshotIndex < _options.ScreenshotCount;
+    }
+
+    // Make the clock and the labels that the time bar can show in this frame: the current labels,
+    // and the labels of each header row in the queue, which can roll in.
+    private void PrepareTimeBar(DateTime now)
+    {
+        _timeBarLabelsStartTime ??= Time.ClampToNextHalfHourIfTenMinutesAway(now);
+
+        _labelsStartTimes.Clear();
+        _labelsStartTimes.Add(_timeBarLabelsStartTime.Value);
+        foreach (var row in _rows)
+        {
+            if (row.HeaderStartTime.HasValue)
+                _labelsStartTimes.Add(row.HeaderStartTime.Value);
+        }
+
+        _theme.PrepareTimeBar(now, _labelsStartTimes);
     }
 
     // The number of scaled pixels to scroll in this frame. It depends on the time, not on the frame rate.
@@ -463,7 +494,7 @@ public class ScrollingGuideRunner : IDisposable
 
         // Do not make up for a long frame, for example while the window moves.
         var seconds = Math.Min(elapsed.TotalSeconds, 0.1);
-        _scrollRemainder += seconds * _esquireGuideThemeProvider.ScrollPixelsPerSecond * Configuration.Scale;
+        _scrollRemainder += seconds * _theme.ScrollPixelsPerSecond * Configuration.Scale;
 
         var step = (int)_scrollRemainder;
         _scrollRemainder -= step;
@@ -474,24 +505,24 @@ public class ScrollingGuideRunner : IDisposable
     private void ScrollBy(int step)
     {
         var rowTop = 0;
-        var rows = _rowsTextureQueue.ToList();
+        using var rows = _rows.GetEnumerator();
 
-        for (var i = 0; i < rows.Count; i++)
+        while (rows.MoveNext())
         {
-            var row = rows[i];
+            var row = rows.Current;
 
-            if (rowTop > _guideYSrcRectOffset + step)
+            if (rowTop > _scrollOffset + step)
                 break;
 
-            if (row.Pause > TimeSpan.Zero && !row.PauseDone && rowTop >= _guideYSrcRectOffset)
+            if (row.Pause > TimeSpan.Zero && !row.PauseDone && rowTop >= _scrollOffset)
             {
                 row.PauseDone = true;
 
                 // Measured on ESQ: the row directly after a row that stopped the scroll does not stop it.
-                if (i + 1 < rows.Count)
-                    rows[i + 1].PauseDone = true;
+                if (rows.MoveNext())
+                    rows.Current.PauseDone = true;
 
-                _guideYSrcRectOffset = rowTop;
+                _scrollOffset = rowTop;
                 _pauseEndTime = _runTime.Elapsed + row.Pause;
                 _logger.LogInformation("Scroll paused for {Seconds} s at {Time:0.00} s", row.Pause.TotalSeconds, _runTime.Elapsed.TotalSeconds);
                 _scrollRemainder = 0;
@@ -501,7 +532,7 @@ public class ScrollingGuideRunner : IDisposable
             rowTop += row.Height;
         }
 
-        _guideYSrcRectOffset += step;
+        _scrollOffset += step;
     }
 
     // ESQ takes the labels of the time bar from the header rows of the grid. When a header row reaches
@@ -509,19 +540,19 @@ public class ScrollingGuideRunner : IDisposable
     private void UpdateTimeBarRoll()
     {
         var scale = Configuration.Scale;
-        var timeBarHeight = _esquireGuideThemeProvider.TimeBarHeight;
+        var timeBarHeight = _theme.TimeBarHeight;
         var rowTop = 0;
 
         _incomingHeaderStartTime = null;
 
-        foreach (var row in _rowsTextureQueue)
+        foreach (var row in _rows)
         {
-            if (rowTop > _guideYSrcRectOffset)
+            if (rowTop > _scrollOffset)
                 break;
 
             if (row.HeaderStartTime.HasValue)
             {
-                var progress = (_guideYSrcRectOffset - rowTop) / (float)scale;
+                var progress = (_scrollOffset - rowTop) / (float)scale;
 
                 if (progress >= timeBarHeight)
                 {
@@ -581,8 +612,8 @@ public class ScrollingGuideRunner : IDisposable
 
         try
         {
-            return new GuideRow(_esquireGuideThemeProvider.GenerateRow(listing),
-                _esquireGuideThemeProvider.GetScrollPause(listing),
+            var generatedRow = _theme.GenerateRow(listing);
+            return new GuideRow(generatedRow.Texture, generatedRow.ScrollPause,
                 (listing as TimeBarListing)?.StartTime);
         }
         catch (Exception ex)
@@ -596,37 +627,37 @@ public class ScrollingGuideRunner : IDisposable
     // that the guide needs at once.
     private void PrepareNextRow()
     {
-        if (_readyRowsQueue.Count >= ReadyRowsTarget)
+        if (_readyRows.Count >= ReadyRowsTarget)
             return;
 
         var row = TryGenerateNextRow();
         if (row != null)
-            _readyRowsQueue.Enqueue(row);
+            _readyRows.Enqueue(row);
     }
 
     // Add rows to the queue until they fill the guide, plus one row below it for the scroll.
     // Use the rows that were made ahead of time first.
     private void FillRowQueue(int guideHeight)
     {
-        var neededHeight = _guideYSrcRectOffset + guideHeight +
-                           _esquireGuideThemeProvider.StandardRowHeight * Configuration.Scale;
+        var neededHeight = _scrollOffset + guideHeight +
+                           _theme.StandardRowHeight * Configuration.Scale;
 
         while (GetQueueHeight() < neededHeight)
         {
-            var row = _readyRowsQueue.TryDequeue(out var readyRow) ? readyRow : TryGenerateNextRow();
+            var row = _readyRows.TryDequeue(out var readyRow) ? readyRow : TryGenerateNextRow();
             if (row == null)
                 break;
 
-            _rowsTextureQueue.Enqueue(row);
+            _rows.Enqueue(row);
         }
     }
 
     // Draw the visible part of each row directly to the window.
     private void DrawRows(float guideY, int guideHeight, int screenWidth)
     {
-        var rowTop = -_guideYSrcRectOffset;
+        var rowTop = -_scrollOffset;
 
-        foreach (var row in _rowsTextureQueue)
+        foreach (var row in _rows)
         {
             if (rowTop >= guideHeight)
                 break;
@@ -664,107 +695,94 @@ public class ScrollingGuideRunner : IDisposable
     // Remove the rows that moved fully above the guide.
     private void RemoveRowsAboveGuide()
     {
-        while (_rowsTextureQueue.TryPeek(out var first) && first.Height <= _guideYSrcRectOffset)
+        while (_rows.TryPeek(out var first) && first.Height <= _scrollOffset)
         {
             _logger.LogDebug("Guide adjustment: removing row texture");
 
-            _rowsTextureQueue.Dequeue();
-            _guideYSrcRectOffset -= first.Height;
+            _rows.Dequeue();
+            _scrollOffset -= first.Height;
             first.Dispose();
         }
     }
 
-    private void RenderFps()
+    // Make the FPS texture again every 30 frames.
+    private void UpdateFpsTexture()
     {
-        if (_updateFPSFrameCounter == 0)
-        {
-            _updateFPSFrameCounter = 30;
-
-            var fps = 1000 / _frameTimes.Average();
-            using var surface = new Surface(TTF.RenderTextBlended(_fontManager[FiraCodeFontKey], $"{fps:0.00 FPS}", 0, Colors.Yellow));
-            _textureManager[FpsTextureKey] = new Texture(SDL.CreateTextureFromSurface(_renderer, surface.SdlSurface));
-        }
-        else
-        {
-            _updateFPSFrameCounter--;
-        }
-
-        if (_textureManager[FpsTextureKey] == null)
+        if (_fpsUpdateCountdown-- > 0 || _frameTimes.Count == 0)
             return;
 
-        var texture = _textureManager[FpsTextureKey];
+        _fpsUpdateCountdown = FpsUpdateFrames;
 
-        if (texture == null)
-            return;
-
-        var lineHeight = _fontManager.FontConfigurations[FiraCodeFontKey].PointSize;
-
-        _ = SDL.GetTextureSize(texture.SdlTexture, out var width, out var height);
-        var fRect = new SDL.FRect
-        {
-            W = width,
-            H = height,
-            X = 0,
-            Y = Configuration.RenderedHeight - lineHeight * Configuration.Scale
-        };
-
-        _ = SDL.RenderTexture(_renderer, texture.SdlTexture, IntPtr.Zero, fRect);
+        var fps = 1000 / _frameTimes.Average();
+        _fpsTexture?.Dispose();
+        _fpsTexture = CreateOverlayTextTexture($"{fps:0.00} FPS");
     }
 
-    private void RenderLogs()
+    private void DrawFps()
     {
-        if (_lastLinesLoggedCount != _containedLineLogger.LinesLogged)
+        if (_fpsTexture == null)
+            return;
+
+        var lineHeight = _fontManager.FontConfigurations[FiraCodeFontKey].PointSize * Configuration.Scale;
+        var (width, height) = _fpsTexture.Size;
+        _ = SDL.RenderTexture(_renderer, _fpsTexture.SdlTexture, IntPtr.Zero,
+            new SDL.FRect { X = 0, Y = Configuration.RenderedHeight - lineHeight, W = width, H = height });
+    }
+
+    // Make the log textures again when a new line is logged.
+    private void UpdateLogTextures()
+    {
+        var linesLogged = _containedLineLogger.LinesLogged;
+        if (_lastLinesLoggedCount == linesLogged)
+            return;
+
+        _lastLinesLoggedCount = linesLogged;
+
+        foreach (var texture in _logTextures)
+            texture.Dispose();
+        _logTextures.Clear();
+
+        foreach (var line in _containedLineLogger.GetLines())
+            _logTextures.Add(CreateOverlayTextTexture(line));
+    }
+
+    private void DrawLogs()
+    {
+        var lineHeight = _fontManager.FontConfigurations[FiraCodeFontKey].PointSize * Configuration.Scale;
+        var y = Configuration.WindowHeight - lineHeight * LogOverlayLines;
+
+        foreach (var texture in _logTextures)
         {
-            _lastLinesLoggedCount = _containedLineLogger.LinesLogged;
-
-            var font = _fontManager[FiraCodeFontKey];
-            var yellow = new SDL.Color { A = 255, R = 255, G = 255, B = 0 };
-
-            var lines = _containedLineLogger.GetLines();
-            _logLineCount = lines.Count;
-
-            for (var i = 0; i < lines.Count; i++)
-            {
-                var line = lines[i];
-                using var surface = new Surface(TTF.RenderTextBlended(font, line, 0, yellow));
-                _textureManager[$"log_{i}"] = new Texture(SDL.CreateTextureFromSurface(_renderer, surface.SdlSurface));
-            }
+            var (width, height) = texture.Size;
+            _ = SDL.RenderTexture(_renderer, texture.SdlTexture, IntPtr.Zero,
+                new SDL.FRect { X = Configuration.WindowWidth - width, Y = y, W = width, H = height });
+            y += lineHeight;
         }
+    }
 
-        var lineHeight = _fontManager.FontConfigurations[FiraCodeFontKey].PointSize;
-        var y = Configuration.WindowHeight - (lineHeight * Configuration.Scale * 50);
-
-        for (var i = 0; i < _logLineCount; i++)
-        {
-            var texture = _textureManager[$"log_{i}"];
-
-            if (texture == null)
-                continue;
-
-            _ = SDL.GetTextureSize(texture.SdlTexture, out var width, out var height);
-            var fRect = new SDL.FRect
-            {
-                W = width,
-                H = height,
-                X = Configuration.WindowWidth - width,
-                Y = y
-            };
-            _ = SDL.RenderTexture(_renderer, texture.SdlTexture, IntPtr.Zero, fRect);
-            y += lineHeight * Configuration.Scale;
-        }
+    // Make a texture of yellow text in the overlay font.
+    private Texture CreateOverlayTextTexture(string text)
+    {
+        using var surface = new Surface(TTF.RenderTextBlended(_fontManager[FiraCodeFontKey], text, 0, Colors.Yellow));
+        return new Texture(SDL.CreateTextureFromSurface(_renderer, surface.SdlSurface));
     }
 
     public void Dispose()
     {
         _listingsLoader?.Dispose();
 
-        while (_rowsTextureQueue.TryDequeue(out var row))
+        while (_rows.TryDequeue(out var row))
             row.Dispose();
 
-        while (_readyRowsQueue.TryDequeue(out var readyRow))
+        while (_readyRows.TryDequeue(out var readyRow))
             readyRow.Dispose();
 
-        _textureManager.Dispose();
+        foreach (var texture in _logTextures)
+            texture.Dispose();
+        _fpsTexture?.Dispose();
+
+        (_theme as IDisposable)?.Dispose();
+        _fontManager.Dispose();
 
         TTF.Quit();
         SDL.DestroyRenderer(_renderer);

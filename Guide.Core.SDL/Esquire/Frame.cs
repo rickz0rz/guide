@@ -1,214 +1,64 @@
-using Guide.Core.SDL.Wrappers;
-
 namespace Guide.Core.SDL.Esquire;
 
+// The bevel of an ESQ box: a highlight on the top and left edges, a shadow on the bottom and right
+// edges, and diagonal corners where they meet.
 public static class Frame
 {
     public const int BevelSize = 4;
 
-    public static void CreateBevelOnTexture(nint renderer, Texture texture, int bevelSize = BevelSize)
+    private static readonly SDL3.SDL.Color Highlight = Colors.Gray170;
+    private static readonly SDL3.SDL.Color Shadow = Colors.Black17;
+    private static readonly SDL3.SDL.Color ShadowCorner = Colors.Gray85;
+
+    // One triangle, made again for each call. The render thread is the only user.
+    private static readonly SDL3.SDL.Vertex[] Triangle = new SDL3.SDL.Vertex[3];
+
+    // Draw the bevel of a box on the current render target. The rectangle is in unscaled pixels.
+    public static void DrawBevel(nint renderer, SDL3.SDL.Rect rect, int bevelSize = BevelSize)
     {
-        _ = SDL3.SDL.GetTextureSize(texture.SdlTexture, out var width, out var height);
+        var (x, y, w, h, b) = (rect.X, rect.Y, rect.W, rect.H, bevelSize);
 
-        var rect = new SDL3.SDL.Rect
-        {
-            W = (int)width / Configuration.Scale,
-            H = (int)height / Configuration.Scale,
-            X = 0,
-            Y = 0
-        };
+        // Highlight: top and left edges.
+        FillRect(renderer, Highlight, x, y, w - b, b);
+        FillRect(renderer, Highlight, x, y + b, b, h - b * 2);
 
-        CreateBevelOnTexture(renderer, texture, rect, bevelSize);
+        // Shadow: bottom and right edges.
+        FillRect(renderer, Shadow, x, y + h - b, w, b);
+        FillRect(renderer, Shadow, x + w - b, y, b, h);
+
+        // Highlight triangles: bottom left and top right.
+        FillTriangle(renderer, Highlight, x, y + h, x, y + h - b, x + b, y + h - b);
+        FillTriangle(renderer, Highlight, x + w, y, x + w - b, y, x + w - b, y + b);
+
+        // Top left: a shadow block with two highlight triangles on it.
+        FillRect(renderer, Shadow, x, y, b, b + 1);
+        FillRect(renderer, Shadow, x, y, b + 1, b);
+        FillTriangle(renderer, Highlight, x, y + 1, x, y + b + 1, x + b, y + b + 1);
+        FillTriangle(renderer, Highlight, x + 1, y, x + b + 1, y, x + b + 1, y + b);
+
+        // Bottom right: a gray block with two shadow triangles on it.
+        FillRect(renderer, ShadowCorner, x + w - b, y + h - (b + 1), b, b + 1);
+        FillRect(renderer, ShadowCorner, x + w - (b + 1), y + h - b, b + 1, b);
+        FillTriangle(renderer, Shadow, x + w, y + h - 1, x + w, y + h - (b + 1), x + w - b, y + h - (b + 1));
+        FillTriangle(renderer, Shadow, x + w - 1, y + h, x + w - (b + 1), y + h, x + w - (b + 1), y + h - b);
     }
 
-    public static void CreateBevelOnTexture(nint renderer, Texture texture, SDL3.SDL.Rect rect, int bevelSize = 4)
+    private static void FillRect(nint renderer, SDL3.SDL.Color color, float x, float y, float w, float h)
     {
-        var frameBevelHighlight = Colors.Gray170;
-        var frameBevelShadow = Colors.Black17;
-        var frameBevelShadowCorner = Colors.Gray85;
+        _ = InternalSDL3.SetRenderDrawColor(renderer, color);
+        InternalSDL3.RenderFillRect(renderer, new ScaledFRect { X = x, Y = y, W = w, H = h });
+    }
 
-        using (_ = new RenderingTarget(renderer, texture))
-        {
-            // Highlight: Top and left edges.
-            _ = InternalSDL3.SetRenderDrawColor(renderer, frameBevelHighlight);
-            foreach (var scaledFRect in new[]
-                     {
-                         new ScaledFRect { H = bevelSize, W = rect.W - bevelSize, X = rect.X, Y = rect.Y },
-                         new ScaledFRect
-                             { H = rect.H - (bevelSize * 2), W = bevelSize, X = rect.X, Y = rect.Y + bevelSize }
-                     })
-            {
-                InternalSDL3.RenderFillRect(renderer, scaledFRect);
-            }
+    private static void FillTriangle(nint renderer, SDL3.SDL.Color color,
+        float x1, float y1, float x2, float y2, float x3, float y3)
+    {
+        var scale = Configuration.Scale;
+        var fColor = color.ToFColor();
 
-            // Shadow: bottom and right edges.
-            _ = InternalSDL3.SetRenderDrawColor(renderer, frameBevelShadow);
-            foreach (var scaledFRect in new[]
-                     {
-                         new ScaledFRect { H = bevelSize, W = rect.W, X = rect.X, Y = rect.Y + rect.H - bevelSize },
-                         new ScaledFRect { H = rect.H, W = bevelSize, X = rect.X + rect.W - bevelSize, Y = rect.Y }
-                     })
-            {
-                InternalSDL3.RenderFillRect(renderer, scaledFRect);
-            }
+        Triangle[0] = new SDL3.SDL.Vertex { Position = new SDL3.SDL.FPoint { X = x1 * scale, Y = y1 * scale }, Color = fColor };
+        Triangle[1] = new SDL3.SDL.Vertex { Position = new SDL3.SDL.FPoint { X = x2 * scale, Y = y2 * scale }, Color = fColor };
+        Triangle[2] = new SDL3.SDL.Vertex { Position = new SDL3.SDL.FPoint { X = x3 * scale, Y = y3 * scale }, Color = fColor };
 
-            // Draw white triangle, bottom left.
-            _ = InternalSDL3.SetRenderDrawColor(renderer, frameBevelHighlight);
-            var vertexListBottomLeft = new List<ScaledVertex>
-            {
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.X, Y = rect.H + rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.X, Y = rect.H - bevelSize + rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = bevelSize + rect.X, Y = rect.H - bevelSize + rect.Y }
-                }
-            };
-            _ = InternalSDL3.RenderGeometry(renderer, IntPtr.Zero, vertexListBottomLeft);
-
-            // Draw white triangle, upper right.
-            var vertexListUpperRight = new List<ScaledVertex>
-            {
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.W + rect.X, Y = rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.W - bevelSize + rect.X, Y = rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.W - bevelSize + rect.X, Y = bevelSize + rect.Y }
-                }
-            };
-            _ = InternalSDL3.RenderGeometry(renderer, IntPtr.Zero, vertexListUpperRight);
-
-            // Render a block on the top-left that's going to be black to render triangles on
-            _ = InternalSDL3.SetRenderDrawColor(renderer, frameBevelShadow);
-            foreach (var scaledFRect in new[]
-                     {
-                         new ScaledFRect { H = bevelSize + 1, W = bevelSize, X = rect.X, Y = rect.Y },
-                         new ScaledFRect { H = bevelSize, W = bevelSize + 1, X = rect.X, Y = rect.Y }
-                     })
-            {
-                InternalSDL3.RenderFillRect(renderer, scaledFRect);
-            }
-
-            // Draw white triangles, upper left
-            var vertexListUpperLeftA = new List<ScaledVertex>
-            {
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.X, Y = 1 + rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.X, Y = bevelSize + 1 + rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = bevelSize + rect.X, Y = bevelSize + 1 + rect.Y }
-                }
-            };
-            _ = InternalSDL3.RenderGeometry(renderer, IntPtr.Zero, vertexListUpperLeftA);
-
-            var vertexListUpperLeftB = new List<ScaledVertex>
-            {
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = 1 + rect.X, Y = rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = bevelSize + 1 + rect.X, Y = rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelHighlight.ToFColor(),
-                    Position = new ScaledFPoint { X = bevelSize + 1 + rect.X, Y = bevelSize + rect.Y }
-                }
-            };
-            _ = InternalSDL3.RenderGeometry(renderer, IntPtr.Zero, vertexListUpperLeftB);
-
-            // Render a block on the bottom-right that's going to be gray to render triangles on
-            _ = InternalSDL3.SetRenderDrawColor(renderer, frameBevelShadowCorner);
-            foreach (var scaledFRect in new[]
-                     {
-                         new ScaledFRect
-                         {
-                             H = bevelSize + 1, W = bevelSize, X = rect.W - bevelSize + rect.X,
-                             Y = rect.H - (bevelSize + 1) + rect.Y
-                         },
-                         new ScaledFRect
-                         {
-                             H = bevelSize, W = bevelSize + 1, X = rect.W - (bevelSize + 1) + rect.X,
-                             Y = rect.H - bevelSize + rect.Y
-                         }
-                     })
-            {
-                InternalSDL3.RenderFillRect(renderer, scaledFRect);
-            }
-
-            // Draw black triangles, lower right
-            _ = InternalSDL3.SetRenderDrawColor(renderer, frameBevelShadow);
-            var vertexListLowerRightA = new List<ScaledVertex>
-            {
-                new()
-                {
-                    Color = frameBevelShadow.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.W + rect.X, Y = rect.H - 1 + rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelShadow.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.W + rect.X, Y = rect.H - (bevelSize + 1) + rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelShadow.ToFColor(),
-                    Position = new ScaledFPoint
-                        { X = rect.W - bevelSize + rect.X, Y = rect.H - (bevelSize + 1) + rect.Y }
-                }
-            };
-            _ = InternalSDL3.RenderGeometry(renderer, IntPtr.Zero, vertexListLowerRightA);
-
-            var vertexListLowerRightB = new List<ScaledVertex>
-            {
-                new()
-                {
-                    Color = frameBevelShadow.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.W - 1 + rect.X, Y = rect.H + rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelShadow.ToFColor(),
-                    Position = new ScaledFPoint { X = rect.W - (bevelSize + 1) + rect.X, Y = rect.H + rect.Y }
-                },
-                new()
-                {
-                    Color = frameBevelShadow.ToFColor(),
-                    Position = new ScaledFPoint
-                        { X = rect.W - (bevelSize + 1) + rect.X, Y = rect.H - bevelSize + rect.Y }
-                }
-            };
-            _ = InternalSDL3.RenderGeometry(renderer, IntPtr.Zero, vertexListLowerRightB);
-        }
+        _ = SDL3.SDL.RenderGeometry(renderer, IntPtr.Zero, Triangle, Triangle.Length, IntPtr.Zero, 0);
     }
 }

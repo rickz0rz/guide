@@ -70,7 +70,7 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
 
     private readonly ILogger _logger;
     private readonly FontManager _fontManager;
-    private FontSizeManager _fontSizeManager;
+    private readonly FontSizeManager _fontSizeManager;
 
     private Texture? _timeBarFrameTexture;
     private readonly Dictionary<DateTime, Texture> _timeBarLabelsTextures = new();
@@ -92,7 +92,6 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
     public SDL3.SDL.Color DefaultGuideBackground => Colors.Blue51;
     public int DefaultWindowWidth => 716;
     public int DefaultWindowHeight => 436;
-    public float ScaleRatio => 1f;
     public FullscreenMode DefaultFullscreenMode => FullscreenMode.Letterbox;
 
     private string GetLineText(Program program)
@@ -127,13 +126,13 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
         return Font.FormatWithFontTokens(generatedDescription);
     }
 
-    public Texture GenerateRow(IListing listing) => listing switch
+    public GeneratedRow GenerateRow(IListing listing) => listing switch
     {
-        ChannelListing channelListing => GenerateChannelListingTexture(channelListing),
-        TimeBarListing timeBarListing => GenerateTimeBarTexture(timeBarListing.StartTime),
-        ImageListing imageListing => GenerateImageListing(imageListing),
-        StandByListing => GenerateStandByTexture(),
-        DateBannerListing dateBannerListing => GenerateDateBannerTexture(dateBannerListing),
+        ChannelListing channelListing => GenerateChannelRow(channelListing),
+        TimeBarListing timeBarListing => new GeneratedRow(GenerateTimeBarTexture(timeBarListing.StartTime), TimeSpan.Zero),
+        ImageListing imageListing => new GeneratedRow(GenerateImageListing(imageListing), TimeSpan.Zero),
+        StandByListing => new GeneratedRow(GenerateStandByTexture(), TimeSpan.Zero),
+        DateBannerListing dateBannerListing => new GeneratedRow(GenerateDateBannerTexture(dateBannerListing), TimeSpan.Zero),
         _ => throw new NotImplementedException(listing.GetType().Name)
     };
 
@@ -201,13 +200,6 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
         return baseline - FontBaseline;
     }
 
-    // Measured on ESQ: the scroll stops for a row that is taller than a standard row, that is, a program
-    // across the full grid with more than 2 lines (usually a movie, sometimes a sports event).
-    public TimeSpan GetScrollPause(IListing listing) =>
-        listing is ChannelListing channelListing && GetProgramCells(channelListing).Any(cell => cell.TextLines.Count > 2)
-            ? TallRowScrollPause
-            : TimeSpan.Zero;
-
     private List<ProgramCell> GetProgramCells(ChannelListing channelListing)
     {
         var gridStartTime = channelListing.FirstColumnStartTime;
@@ -253,7 +245,7 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
         return cells;
     }
 
-    private Texture GenerateChannelListingTexture(ChannelListing channelListing)
+    private GeneratedRow GenerateChannelRow(ChannelListing channelListing)
     {
         var cells = GetProgramCells(channelListing);
 
@@ -272,88 +264,81 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
                 ChannelColumnWidth);
             DrawCenteredText(channelListing.CallSign, Colors.Yellow, ChannelTextCenter, CallSignTop,
                 ChannelColumnWidth);
-        }
+            Frame.DrawBevel(_renderer, new SDL3.SDL.Rect { X = 0, Y = 0, W = ChannelColumnWidth, H = rowHeight });
 
-        Frame.CreateBevelOnTexture(_renderer, rowTexture,
-            new SDL3.SDL.Rect { X = 0, Y = 0, W = ChannelColumnWidth, H = rowHeight });
-
-        // Draw an empty cell for each half hour that has no program.
-        var filledColumns = cells.SelectMany(cell => Enumerable.Range(cell.FirstColumn, cell.ColumnCount)).ToHashSet();
-        for (var column = 0; column < ProgramColumnWidths.Length; column++)
-        {
-            if (filledColumns.Contains(column))
-                continue;
-
-            Frame.CreateBevelOnTexture(_renderer, rowTexture, new SDL3.SDL.Rect
+            // Draw an empty cell for each half hour that has no program.
+            for (var column = 0; column < ProgramColumnWidths.Length; column++)
             {
-                X = ColumnX(column), Y = 0, W = ProgramColumnWidths[column], H = rowHeight
-            });
-        }
+                if (cells.Any(cell => column >= cell.FirstColumn && column <= cell.LastColumn))
+                    continue;
 
-        foreach (var cell in cells)
-        {
-            var width = ColumnsWidth(cell.FirstColumn, cell.LastColumn);
-            using var programTexture = GenerateProgramTexture(cell, width, rowHeight);
-
-            using (_ = new RenderingTarget(_renderer, rowTexture))
-            {
-                var fRect = new SDL3.SDL.FRect
+                Frame.DrawBevel(_renderer, new SDL3.SDL.Rect
                 {
-                    X = ColumnX(cell.FirstColumn) * Configuration.Scale,
-                    Y = 0,
-                    W = programTexture.Size.w,
-                    H = programTexture.Size.h
-                };
-
-                _ = SDL3.SDL.RenderTexture(_renderer, programTexture.SdlTexture, IntPtr.Zero, fRect);
+                    X = ColumnX(column), Y = 0, W = ProgramColumnWidths[column], H = rowHeight
+                });
             }
+
+            foreach (var cell in cells)
+                DrawProgramCell(cell, rowHeight);
         }
 
-        return rowTexture;
+        // Measured on ESQ: the scroll stops for a row that is taller than a standard row, that is, a program
+        // across the full grid with more than 2 lines (usually a movie, sometimes a sports event).
+        var scrollPause = lines > 2 ? TallRowScrollPause : TimeSpan.Zero;
+        return new GeneratedRow(rowTexture, scrollPause);
     }
 
-    private Texture GenerateProgramTexture(ProgramCell cell, int width, int height)
+    // Draw a program cell on the row: the arrows, the text and the bevel. The text cannot go outside the cell.
+    private void DrawProgramCell(ProgramCell cell, int rowHeight)
     {
-        var programTexture = new Texture(_renderer, width, height);
+        var width = ColumnsWidth(cell.FirstColumn, cell.LastColumn);
 
-        using (_ = new RenderingTarget(_renderer, programTexture))
+        using var _ = new RenderingViewport(_renderer, ColumnX(cell.FirstColumn), 0, width, rowHeight);
+
+        if (cell.LeftArrow != ArrowType.None)
+            DrawArrow(cell.LeftArrow, pointsRight: false, CellTextLeft);
+
+        // ESQ puts the right arrows at fixed places in the grid, not at the right edge of the cell.
+        if (cell.RightArrow != ArrowType.None)
         {
-            _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Transparent);
-            _ = SDL3.SDL.RenderClear(_renderer);
-
-            if (cell.LeftArrow != ArrowType.None)
-                DrawArrow(cell.LeftArrow, pointsRight: false, CellTextLeft);
-
-            // ESQ puts the right arrows at fixed places in the grid, not at the right edge of the cell.
-            if (cell.RightArrow != ArrowType.None)
-            {
-                var arrowX = cell.RightArrow == ArrowType.Double ? DoubleRightArrowX : SingleRightArrowX;
-                DrawArrow(cell.RightArrow, pointsRight: true, arrowX - ColumnX(cell.FirstColumn));
-            }
-
-            for (var line = 0; line < cell.TextLines.Count; line++)
-            {
-                // The arrows are only as tall as the first two lines.
-                var leftMargin = line < 2 ? cell.LeftMargin : 0;
-                DrawText(cell.TextLines[line], Colors.Gray170, CellTextLeft + leftMargin,
-                    GetLineTop(line, cell.TextLines.Count));
-            }
+            var arrowX = cell.RightArrow == ArrowType.Double ? DoubleRightArrowX : SingleRightArrowX;
+            DrawArrow(cell.RightArrow, pointsRight: true, arrowX - ColumnX(cell.FirstColumn));
         }
 
-        Frame.CreateBevelOnTexture(_renderer, programTexture);
-        return programTexture;
+        for (var line = 0; line < cell.TextLines.Count; line++)
+        {
+            // The arrows are only as tall as the first two lines.
+            var leftMargin = line < 2 ? cell.LeftMargin : 0;
+            DrawText(cell.TextLines[line], Colors.Gray170, CellTextLeft + leftMargin,
+                GetLineTop(line, cell.TextLines.Count));
+        }
+
+        Frame.DrawBevel(_renderer, new SDL3.SDL.Rect { X = 0, Y = 0, W = width, H = rowHeight });
+    }
+
+    public void PrepareTimeBar(DateTime now, IReadOnlyCollection<DateTime> labelsStartTimes)
+    {
+        _timeBarFrameTexture ??= GenerateTimeBarTexture(null);
+
+        // Keep only the labels that the time bar can show soon.
+        foreach (var startTime in _timeBarLabelsTextures.Keys.Where(time => !labelsStartTimes.Contains(time)).ToList())
+        {
+            _timeBarLabelsTextures[startTime].Dispose();
+            _timeBarLabelsTextures.Remove(startTime);
+        }
+
+        foreach (var startTime in labelsStartTimes)
+            GetTimeBarLabelsTexture(startTime);
+
+        PrepareClock(now);
     }
 
     // Draw the time bar with its clock. The labels show the times of the last header row that reached
     // the top of the guide. While the next header row passes the top, ESQ rolls its labels in: in each
     // box, the old labels move up and out and the new labels come in from below. The frame does not move.
-    public void DrawTimeBar(float x, float y, DateTime now, DateTime labelsStartTime,
-        DateTime? incomingStartTime, float rollProgress)
+    public void DrawTimeBar(float x, float y, DateTime labelsStartTime, DateTime? incomingStartTime, float rollProgress)
     {
-        _timeBarFrameTexture ??= GenerateTimeBarTexture(null);
-
-        var timeBarRect = new SDL3.SDL.FRect { X = x, Y = y, W = _timeBarFrameTexture.Size.w, H = _timeBarFrameTexture.Size.h };
-        _ = SDL3.SDL.RenderTexture(_renderer, _timeBarFrameTexture.SdlTexture, IntPtr.Zero, timeBarRect);
+        DrawTexture(_timeBarFrameTexture, x, y);
 
         var roll = incomingStartTime.HasValue ? Math.Clamp(rollProgress, 0, TimeBarHeight) : 0;
         DrawTimeBarLabels(x, y, labelsStartTime, -roll);
@@ -361,10 +346,21 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
         if (incomingStartTime.HasValue)
             DrawTimeBarLabels(x, y, incomingStartTime.Value, TimeBarHeight - roll);
 
-        DrawClock(x, y, now);
+        DrawTexture(_clockTexture, x, y);
+    }
+
+    // Draw a whole texture at a position in pixels.
+    private void DrawTexture(Texture? texture, float x, float y)
+    {
+        if (texture == null)
+            return;
+
+        var destination = new SDL3.SDL.FRect { X = x, Y = y, W = texture.Size.w, H = texture.Size.h };
+        _ = SDL3.SDL.RenderTexture(_renderer, texture.SdlTexture, IntPtr.Zero, destination);
     }
 
     // Draw the labels moved down by an offset (unscaled), clipped to the inside of each box.
+    // PrepareTimeBar makes the labels texture. If it did not, make it now, later in the frame.
     private void DrawTimeBarLabels(float x, float y, DateTime startTime, float offset)
     {
         var labels = GetTimeBarLabelsTexture(startTime);
@@ -402,13 +398,6 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
         if (_timeBarLabelsTextures.TryGetValue(startTime, out var texture))
             return texture;
 
-        // Keep only the textures that a roll can use.
-        foreach (var oldStartTime in _timeBarLabelsTextures.Keys.Where(time => time < startTime.AddHours(-1)).ToList())
-        {
-            _timeBarLabelsTextures[oldStartTime].Dispose();
-            _timeBarLabelsTextures.Remove(oldStartTime);
-        }
-
         texture = new Texture(_renderer, GridWidth, TimeBarHeight);
         using (_ = new RenderingTarget(_renderer, texture))
         {
@@ -421,30 +410,28 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
         return texture;
     }
 
-    private void DrawClock(float x, float y, DateTime now)
+    // Make the clock texture again when the time on the clock changes.
+    private void PrepareClock(DateTime now)
     {
         // ESQ formats the clock with "%2d:%02d:%02d" at x = 44. A one-digit hour has a space before it.
         var hour = now.Hour % 12 == 0 ? 12 : now.Hour % 12;
         var clockText = $"{hour}:{now:mm}:{now:ss}";
-        if (_clockTexture == null || _clockText != clockText)
+        if (_clockTexture != null && _clockText == clockText)
+            return;
+
+        _clockTexture?.Dispose();
+        _clockTexture = new Texture(_renderer, ChannelColumnWidth, TimeBarHeight);
+
+        using (_ = new RenderingTarget(_renderer, _clockTexture))
         {
-            _clockTexture?.Dispose();
-            _clockTexture = new Texture(_renderer, ChannelColumnWidth, TimeBarHeight);
+            _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Transparent);
+            _ = SDL3.SDL.RenderClear(_renderer);
 
-            using (_ = new RenderingTarget(_renderer, _clockTexture))
-            {
-                _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Transparent);
-                _ = SDL3.SDL.RenderClear(_renderer);
-
-                var padding = hour < 10 ? TextWidth(" ") : 0;
-                DrawText(clockText, Colors.Gray170, ClockLeft + padding, HeaderTextTop);
-            }
-
-            _clockText = clockText;
+            var padding = hour < 10 ? _fontSizeManager[' '].width : 0;
+            DrawText(clockText, Colors.Gray170, ClockLeft + padding, HeaderTextTop);
         }
 
-        var clockRect = new SDL3.SDL.FRect { X = x, Y = y, W = _clockTexture.Size.w, H = _clockTexture.Size.h };
-        _ = SDL3.SDL.RenderTexture(_renderer, _clockTexture.SdlTexture, IntPtr.Zero, clockRect);
+        _clockText = clockText;
     }
 
     // The header row: the frame and, with a start time, the half-hour labels. The clock box is empty.
@@ -460,15 +447,14 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
 
             if (firstColumnStartTime.HasValue)
                 DrawHeaderLabels(firstColumnStartTime.Value);
-        }
 
-        Frame.CreateBevelOnTexture(_renderer, timeBarTexture,
-            new SDL3.SDL.Rect { X = 0, Y = 0, W = ChannelColumnWidth, H = TimeBarHeight });
+            Frame.DrawBevel(_renderer, new SDL3.SDL.Rect { X = 0, Y = 0, W = ChannelColumnWidth, H = TimeBarHeight });
 
-        for (var column = 0; column < ProgramColumnWidths.Length; column++)
-        {
-            Frame.CreateBevelOnTexture(_renderer, timeBarTexture,
-                new SDL3.SDL.Rect { X = ColumnX(column), Y = 0, W = ProgramColumnWidths[column], H = TimeBarHeight });
+            for (var column = 0; column < ProgramColumnWidths.Length; column++)
+            {
+                Frame.DrawBevel(_renderer,
+                    new SDL3.SDL.Rect { X = ColumnX(column), Y = 0, W = ProgramColumnWidths[column], H = TimeBarHeight });
+            }
         }
 
         return timeBarTexture;
@@ -499,12 +485,11 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
 
             // Measured on ESQ: the date is centered in 3 * 172 pixels, with no offset.
             DrawText(date, Colors.Yellow, ChannelColumnWidth + (programsWidth - TextWidth(date)) / 2f, HeaderTextTop);
-        }
 
-        Frame.CreateBevelOnTexture(_renderer, rowTexture,
-            new SDL3.SDL.Rect { X = 0, Y = 0, W = ChannelColumnWidth, H = TimeBarHeight });
-        Frame.CreateBevelOnTexture(_renderer, rowTexture,
-            new SDL3.SDL.Rect { X = ChannelColumnWidth, Y = 0, W = GridWidth - ChannelColumnWidth, H = TimeBarHeight });
+            Frame.DrawBevel(_renderer, new SDL3.SDL.Rect { X = 0, Y = 0, W = ChannelColumnWidth, H = TimeBarHeight });
+            Frame.DrawBevel(_renderer,
+                new SDL3.SDL.Rect { X = ChannelColumnWidth, Y = 0, W = GridWidth - ChannelColumnWidth, H = TimeBarHeight });
+        }
 
         return rowTexture;
     }
@@ -544,9 +529,9 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
             // draws the words with one space between them.
             var words = StandByMessage.Split(' ', StringSplitOptions.RemoveEmptyEntries);
             DrawText(string.Join(' ', words), Colors.Gray170, messageX, messageTop, StandByMessageMaximumWidth);
-        }
 
-        Frame.CreateBevelOnTexture(_renderer, rowTexture);
+            Frame.DrawBevel(_renderer, new SDL3.SDL.Rect { X = 0, Y = 0, W = GridWidth, H = StandardRowHeight });
+        }
         return rowTexture;
     }
 
@@ -622,7 +607,7 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
 
         foreach (var component in targetString.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
-            var componentLength = component.ToCharArray().Select(c => _fontSizeManager[$"{c}"]).Sum(v => v.width);
+            var componentLength = TextWidth(component);
             var paddedComponentLength = (string.IsNullOrWhiteSpace(currentLine) ? 0 : _fontSizeManager[' '].width) + componentLength;
 
             if (currentLineLength + paddedComponentLength > lineWidth)
@@ -641,11 +626,10 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
                 else
                 {
                     // We have to split the line in the middle somewhere.
-                    var chars = component.ToCharArray();
                     var componentSubLength = 0;
                     var chunk = string.Empty;
 
-                    foreach (var targetChar in chars)
+                    foreach (var targetChar in component)
                     {
                         var glyphWidth = _fontSizeManager[targetChar].width;
                         var newSubLength = componentSubLength + glyphWidth;
