@@ -29,6 +29,7 @@
       <ProjectReference Include="..\Guide.Core.Data.ChannelsDVR\Guide.Core.Data.ChannelsDVR.csproj" />
       <ProjectReference Include="..\Guide.Core.SDL\Guide.Core.SDL.csproj" />
       <ProjectReference Include="..\Guide.Core\Guide.Core.csproj" />
+      <ProjectReference Include="..\Guide.Streaming\Guide.Streaming.csproj" />
       <ProjectReference Include="..\XmlTv\XmlTv.csproj" />
     </ItemGroup>
 

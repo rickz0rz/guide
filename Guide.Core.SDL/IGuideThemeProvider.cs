@@ -23,6 +23,12 @@ public interface IGuideThemeProvider
     // The speed of the scroll, in unscaled pixels per second.
     double ScrollPixelsPerSecond { get; }
 
+    // The area of the ads above the guide, in unscaled pixels of the canvas.
+    SDL3.SDL.Rect AdArea { get; }
+
+    // The picture on a TV, for the stream.
+    TvPicture TvPicture { get; }
+
     void SetRenderer(nint renderer);
 
     // Make the textures of the time bar: the frame, the clock at this time, and the labels for each

@@ -60,8 +60,9 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
     public int GuideHeight => 172;
     public int TimeBarGap => 2;
 
-    // ESQ scrolls 1 line (2 pixels here) every 4 fields at the default speed (3): 30 pixels each second.
-    public double ScrollPixelsPerSecond => 30;
+    // ESQ scrolls 1 line (2 pixels here) every 4 fields at the default speed (3). NTSC has 60000 / 1001 fields
+    // each second, so the speed is 29.97 pixels each second: 1 pixel for each picture of a 29.97 FPS stream.
+    public double ScrollPixelsPerSecond => 2 * (60000 / 1001.0) / 4;
     public int StandardRowHeight => 56;
     public int TimeBarHeight => 34;
     public int GridWidth => ChannelColumnWidth + ProgramColumnWidths.Sum();
@@ -93,6 +94,16 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
     public int DefaultWindowWidth => 716;
     public int DefaultWindowHeight => 436;
     public FullscreenMode DefaultFullscreenMode => FullscreenMode.Letterbox;
+
+    // Measured on ESQ (docs/prevue-ads.png in the esquire repository): a logo is 640 pixels wide and 220 rows high.
+    // Its top is 24 rows from the top of the screen, and its center is the center of the grid.
+    public SDL3.SDL.Rect AdArea => new() { X = 38, Y = 6, W = 640, H = 220 };
+
+    // The Amiga picture of ESQ is 768 by 480 pixels. The time bar of ESQ starts at (66, 246), and the time bar of the
+    // canvas starts at (10, 228), so the canvas starts at (56, 18). A TV shows 432 of the 480 rows, and the 4:3
+    // width of those rows (672 pixels, because a pixel is 22 / 26 of a square pixel). The center of that area is
+    // 34 pixels to the left of the center of a standard screen, as in the stream of the esquire repository.
+    public TvPicture TvPicture => new(768, 480, 56, 18, 64, 30, 672, 432);
 
     private string GetLineText(Program program)
     {

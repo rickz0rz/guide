@@ -32,10 +32,20 @@ logger.LogInformation("Current process ID: {processId}", System.Diagnostics.Proc
 
 Guide.NativeLibraryResolver.Register();
 
-var options = Guide.RunnerOptions.Parse(args);
+Guide.RunnerOptions options;
+try
+{
+    options = Guide.RunnerOptions.Parse(args);
+}
+catch (ArgumentException e)
+{
+    Console.Error.WriteLine(e.Message);
+    return 2;
+}
 
 // The fonts and images load from relative paths, so run from the folder of the build output.
 Directory.SetCurrentDirectory(AppContext.BaseDirectory);
 
 using var guide = new Guide.ScrollingGuideRunner(logger, options);
 guide.Run();
+return 0;

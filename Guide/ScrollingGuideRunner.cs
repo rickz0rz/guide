@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Guide.Ads;
 using Guide.Core;
+using Guide.Core.Ads;
 using Guide.Core.Data;
 using Guide.Core.Data.ChannelsDVR;
 using Guide.Core.Logging;
@@ -8,6 +11,7 @@ using Guide.Core.SDL;
 using Guide.Core.SDL.Esquire;
 using Guide.Core.SDL.Wrappers;
 using Guide.Core.Utilities;
+using Guide.Streaming;
 using Microsoft.Extensions.Logging;
 using SDL3;
 
@@ -20,9 +24,13 @@ namespace Guide;
 // - Move the ESQ-specific code out of this class.
 
 // Scrolls the rows of the guide below the time bar. Each frame:
-// 1. Make the textures that the frame needs (rows, clock, labels, overlays).
-// 2. Draw the background, the visible rows, the time bar and the overlays to the window.
+// 1. Make the textures that the frame needs (rows, clock, labels, ads, overlays).
+// 2. Draw the background, the ad, the visible rows, the time bar and the overlays.
 // 3. Move the scroll and the time bar roll for the next frame.
+//
+// With a stream or without a window, the guide draws to the "stage": a texture with the picture of ESQ on a TV, at
+// scale 1 (see TvPicture). The stream takes its pictures from the stage. The window, if there is one, shows the part
+// of the stage that the stream shows.
 public class ScrollingGuideRunner : IDisposable
 {
     private const string FiraCodeFontKey = "FiraCode";
@@ -101,11 +109,28 @@ public class ScrollingGuideRunner : IDisposable
 
     private ListingsLoader? _listingsLoader;
 
+    private readonly bool _headless;
+    private readonly List<PosixSignalRegistration> _signalRegistrations = [];
+    private nint _headlessSurface;
+    private Texture? _stage;
+    private uint[] _stagePixels = [];
+    private VideoStream? _stream;
+    private MusicQueue? _music;
+    private AdRotation? _ads;
+
+    // In the frames that the stream asks for: the time of the guide, from the clock of the stream.
+    private TimeSpan? _frameTime;
+    private bool _captureFrame;
+    private long _headlessFrame;
+
     public ScrollingGuideRunner(ILogger logger, RunnerOptions options)
     {
         _options = options;
+        _headless = options.Headless;
 
-        if (!SDL.Init(SDL.InitFlags.Video))
+        // Without a window, the guide needs only the events of SDL (for example, Ctrl-C gives a quit event). It then
+        // runs on a host with no display.
+        if (!SDL.Init(_headless ? SDL.InitFlags.Events : SDL.InitFlags.Video))
         {
             throw new Exception($"There was an issue initializing SDL. {SDL.GetError()}");
         }
@@ -119,6 +144,13 @@ public class ScrollingGuideRunner : IDisposable
         _containedLineLogger = ContainedLineLoggerProvider.Logger;
     }
 
+    // The time of the guide. The scroll, its pauses, the ads and the screenshots use it. With a stream and no window,
+    // it is the time of the picture that the stream asks for, so the scroll moves the same distance in each picture.
+    private TimeSpan GuideTime => _frameTime ?? _runTime.Elapsed;
+
+    // True if the guide draws to the stage, not directly to the window.
+    private bool UsesStage => _stage != null;
+
     public void Run()
     {
         Setup();
@@ -129,9 +161,11 @@ public class ScrollingGuideRunner : IDisposable
             stopWatch.Restart();
 
             PollEvents();
+            if (!WaitForHeadlessFrame())
+                continue;
             Render();
 
-            if (_thirtyFpsLimit)
+            if (_thirtyFpsLimit && !_headless)
             {
                 var delay = ThirtyFpsFrameMilliseconds - (int)stopWatch.Elapsed.TotalMilliseconds;
                 if (delay > 0)
@@ -149,19 +183,57 @@ public class ScrollingGuideRunner : IDisposable
         }
     }
 
-    private void Setup()
+    // Without a window, wait until the next picture: the stream asks for it, or 29.97 pictures each second come
+    // without a stream. False if no picture is necessary yet.
+    private bool WaitForHeadlessFrame()
     {
-        _window = SDL.CreateWindow("Guide",
-            _theme.DefaultWindowWidth,
-            _theme.DefaultWindowHeight,
-            SDL.WindowFlags.HighPixelDensity | SDL.WindowFlags.InputFocus);
+        if (!_headless)
+            return true;
 
-        if (_window == IntPtr.Zero)
+        if (_stream != null)
         {
-            throw new Exception($"There was an issue creating the window. {SDL.GetError()}");
+            if (!_stream.WaitForFrameRequest(TimeSpan.FromMilliseconds(100), out var frame))
+                return false;
+
+            _frameTime = TimeSpan.FromSeconds(frame / VideoStream.FramesPerSecond);
+            _captureFrame = true;
+            return true;
         }
 
-        _renderer = SDL.CreateRenderer(_window, "");
+        var time = TimeSpan.FromSeconds(_headlessFrame++ / VideoStream.FramesPerSecond);
+        var wait = time - _runTime.Elapsed;
+        if (wait > TimeSpan.Zero)
+            Thread.Sleep(wait);
+        _frameTime = time;
+        return true;
+    }
+
+    private void Setup()
+    {
+        var tv = _theme.TvPicture;
+        if (_headless)
+        {
+            // The software renderer draws to a surface in memory.
+            _headlessSurface = SDL.CreateSurface(tv.Width, tv.Height, SDL.PixelFormat.ARGB8888);
+            _renderer = _headlessSurface == IntPtr.Zero ? IntPtr.Zero : SDL.CreateSoftwareRenderer(_headlessSurface);
+        }
+        else
+        {
+            var streaming = _options.StreamPort != null;
+            _window = SDL.CreateWindow("Guide",
+                streaming ? tv.AreaHeight * 4 / 3 : _theme.DefaultWindowWidth,
+                streaming ? tv.AreaHeight : _theme.DefaultWindowHeight,
+                SDL.WindowFlags.HighPixelDensity | SDL.WindowFlags.InputFocus |
+                (streaming ? SDL.WindowFlags.Resizable : 0));
+
+            if (_window == IntPtr.Zero)
+            {
+                throw new Exception($"There was an issue creating the window. {SDL.GetError()}");
+            }
+
+            _renderer = SDL.CreateRenderer(_window, "");
+        }
+
         if (_renderer == IntPtr.Zero)
         {
             throw new Exception($"There was an issue creating the renderer. {SDL.GetError()}");
@@ -170,6 +242,27 @@ public class ScrollingGuideRunner : IDisposable
         _ = SDL.SetRenderDrawBlendMode(_renderer, SDL.BlendMode.Blend);
 
         _theme.SetRenderer(_renderer);
+
+        if (_headless || _options.StreamPort != null)
+            SetUpStage();
+
+        if (_options.AdsDirectory != null)
+        {
+            try
+            {
+                _ads = new AdRotation(_logger, AdSettings.Read(_options.AdsDirectory),
+                    TimeSpan.FromSeconds(_options.AdSeconds));
+            }
+            catch (Exception e) when (e is FormatException or System.Text.Json.JsonException)
+            {
+                throw new Exception($"The file {AdSettings.SettingsFile} of the ads has an error: {e.Message}", e);
+            }
+
+            _ads.Load(_renderer);
+        }
+
+        if (_options.StreamPort is { } port)
+            StartStream(port);
 
         if (_options.StartTime.HasValue)
             Clock.Offset = _options.StartTime.Value - DateTime.Now;
@@ -180,13 +273,162 @@ public class ScrollingGuideRunner : IDisposable
         _listingsLoader = new ListingsLoader(_logger, provider);
         _listingsLoader.Request();
 
-        SetFullscreen();
-        SetVSync();
-        SetScaleFromWindowSize();
+        if (!_headless)
+        {
+            SetFullscreen();
+            SetVSync();
+        }
+
+        if (UsesStage)
+            SetWindowSize();
+        else
+            SetScaleFromWindowSize();
+
+        // Stop the loop for Ctrl-C (SIGINT) and for SIGTERM, for example from a service manager. Then Dispose stops
+        // ffmpeg and removes the files of the stream. .NET handles these signals before SDL can.
+        foreach (var signal in new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM })
+        {
+            _signalRegistrations.Add(PosixSignalRegistration.Create(signal, context =>
+            {
+                context.Cancel = true;
+                _logger.LogInformation("Signal {Signal}: stopping", context.Signal);
+                _running = false;
+            }));
+        }
 
         _running = true;
         _nextScreenshotSeconds = _options.ScreenshotDelaySeconds;
         _runTime.Start();
+    }
+
+    // The stage has the picture of ESQ at scale 1. The canvas of the guide has its usual place in that picture.
+    private void SetUpStage()
+    {
+        var tv = _theme.TvPicture;
+        Configuration.Scale = 1;
+        Configuration.X = tv.CanvasX;
+        Configuration.Y = tv.CanvasY;
+        Configuration.DrawableWidth = Configuration.RenderedWidth = _theme.DefaultWindowWidth;
+        Configuration.DrawableHeight = Configuration.RenderedHeight = _theme.DefaultWindowHeight;
+
+        _stage = new Texture(_renderer, tv.Width, tv.Height);
+        _ = SDL.SetTextureBlendMode(_stage.SdlTexture, SDL.BlendMode.None);
+        _ = SDL.SetTextureScaleMode(_stage.SdlTexture, SDL.ScaleMode.Linear);
+        _stagePixels = new uint[tv.Width * tv.Height];
+        _logger.LogInformation("[Stage] {Width} x {Height}, canvas at {X}, {Y}", tv.Width, tv.Height, tv.CanvasX,
+            tv.CanvasY);
+    }
+
+    // The part of the stage that the stream shows.
+    private StreamCrop? GetStreamCrop()
+    {
+        if (_options.StreamCrop == StreamCropMode.Full)
+            return null;
+
+        var tv = _theme.TvPicture;
+        var x = Math.Clamp(tv.AreaX + _options.StreamCropShift, 0, tv.Width - tv.AreaWidth) & ~1;
+        return new StreamCrop(x, tv.AreaY, tv.AreaWidth, tv.AreaHeight);
+    }
+
+    private void StartStream(int port)
+    {
+        if (!StreamEncoder.IsAvailable())
+            throw new Exception("The stream needs ffmpeg, and ffmpeg is not on the PATH.");
+
+        _music = new MusicQueue(_logger)
+        {
+            Loop = true,
+            Gap = TimeSpan.FromSeconds(_options.StreamAudioGapSeconds)
+        };
+
+        if (_options.StreamAudio != null)
+        {
+            var files = PlaylistFile.Read(_options.StreamAudio);
+            if (files.Count == 0)
+                _logger.LogWarning("The audio playlist {Playlist} has no audio files.", _options.StreamAudio);
+            foreach (var file in files)
+                _music.Add(file);
+            _logger.LogInformation("Music: {Count} files from {Playlist}", files.Count, _options.StreamAudio);
+        }
+
+        var tv = _theme.TvPicture;
+        _stream = new VideoStream(new StreamSettings
+        {
+            Port = port,
+            ChannelName = _options.StreamName,
+            PictureWidth = tv.Width,
+            PictureHeight = tv.Height,
+            Crop = GetStreamCrop(),
+            Filter = _options.StreamFilter,
+            Encoder = StreamEncoder.Choose(_options.StreamCodec, _options.StreamEncoder, _logger),
+            FfmpegFilter = _options.StreamFfmpegFilter
+        }, _music, _logger, _ads != null ? [new AdRequests(_ads)] : []);
+    }
+
+    // Read the stage, and send it to the stream.
+    private unsafe void CaptureStage()
+    {
+        var read = SDL.RenderReadPixels(_renderer, null);
+        if (read == IntPtr.Zero)
+        {
+            _logger.LogError("Unable to read the stage: {Error}", SDL.GetError());
+            return;
+        }
+
+        using var readSurface = new Surface(read);
+        var converted = SDL.ConvertSurface(read, SDL.PixelFormat.ARGB8888);
+        if (converted == IntPtr.Zero)
+        {
+            _logger.LogError("Unable to convert the stage: {Error}", SDL.GetError());
+            return;
+        }
+
+        using var _ = new Surface(converted);
+        var surface = Marshal.PtrToStructure<SDL.Surface>(converted);
+        var width = Math.Min(surface.Width, _theme.TvPicture.Width);
+        for (var y = 0; y < Math.Min(surface.Height, _theme.TvPicture.Height); y++)
+        {
+            var row = new ReadOnlySpan<uint>((void*)(surface.Pixels + y * surface.Pitch), width);
+            row.CopyTo(_stagePixels.AsSpan(y * _theme.TvPicture.Width));
+        }
+
+        _stream!.Submit(_stagePixels);
+    }
+
+    // With the stage, the window shows the part of the stage that the stream shows, in a 4:3 picture.
+    private void SetWindowSize()
+    {
+        if (_window == IntPtr.Zero)
+        {
+            Configuration.WindowWidth = _theme.TvPicture.Width;
+            Configuration.WindowHeight = _theme.TvPicture.Height;
+            return;
+        }
+
+        _ = SDL.GetWindowSizeInPixels(_window, out var width, out var height);
+        Configuration.WindowWidth = width;
+        Configuration.WindowHeight = height;
+        _logger.LogInformation(@"[Window] Window Size: {Width} x {Height}", width, height);
+    }
+
+    // Draw the stage to the window, as large as the window permits, in a 4:3 picture.
+    private void DrawStageToWindow()
+    {
+        var tv = _theme.TvPicture;
+        var crop = GetStreamCrop();
+        var source = crop is { } area
+            ? new SDL.FRect { X = area.X, Y = area.Y, W = area.Width, H = area.Height }
+            : new SDL.FRect { X = 0, Y = 0, W = tv.Width, H = tv.Height };
+
+        float windowWidth = Configuration.WindowWidth;
+        float windowHeight = Configuration.WindowHeight;
+        var height = Math.Min(windowHeight, windowWidth * 3 / 4);
+        var width = height * 4 / 3;
+
+        _ = SDL.RenderTexture(_renderer, _stage!.SdlTexture, source, new SDL.FRect
+        {
+            X = (windowWidth - width) / 2, Y = (windowHeight - height) / 2, W = width, H = height
+        });
     }
 
     private void SaveScreenshot(string path)
@@ -304,7 +546,7 @@ public class ScrollingGuideRunner : IDisposable
                         removedRow.Dispose();
                         _logger.LogInformation("Destroying current first row texture");
                         break;
-                    case SDL.Keycode.F:
+                    case SDL.Keycode.F when !_headless:
                         _fullscreen = !_fullscreen;
                         SetFullscreen();
                         break;
@@ -322,7 +564,7 @@ public class ScrollingGuideRunner : IDisposable
 
                         _logger.LogInformation("Fullscreen mode change: {FullscreenMode}", _currentFullscreenMode);
 
-                        if (_fullscreen)
+                        if (_fullscreen && !UsesStage)
                         {
                             SetScaleFromWindowSize();
                             ResetGuideTextures();
@@ -343,7 +585,7 @@ public class ScrollingGuideRunner : IDisposable
                         _showFps = !_showFps;
                         _logger.LogInformation("Show fps: {ShowFps}", _showFps);
                         break;
-                    case SDL.Keycode.V:
+                    case SDL.Keycode.V when !_headless:
                         _vsync = !_vsync;
                         SetVSync();
                         break;
@@ -351,8 +593,16 @@ public class ScrollingGuideRunner : IDisposable
             }
             else if (sdlEvent.Type == (uint)SDL.EventType.WindowPixelSizeChanged)
             {
-                SetScaleFromWindowSize();
-                ResetGuideTextures();
+                if (UsesStage)
+                {
+                    // The stage has a fixed size. Only the picture in the window changes.
+                    SetWindowSize();
+                }
+                else
+                {
+                    SetScaleFromWindowSize();
+                    ResetGuideTextures();
+                }
             }
         }
     }
@@ -399,33 +649,83 @@ public class ScrollingGuideRunner : IDisposable
         FillRowQueue(guideHeight);
         PrepareNextRow();
         PrepareTimeBar(now);
-        if (_showLogs) UpdateLogTextures();
-        if (_showFps) UpdateFpsTexture();
+        _ads?.Update(GuideTime);
+        if (_showLogs && !_headless) UpdateLogTextures();
+        if (_showFps && !_headless) UpdateFpsTexture();
 
         UpdateScroll(guideHeight);
 
-        _ = SDL.SetRenderTarget(_renderer, IntPtr.Zero);
+        // With a window, send a picture to the stream when it asks for one.
+        var capture = _captureFrame || (_stream != null && !_headless &&
+                                        _stream.WaitForFrameRequest(TimeSpan.Zero, out _));
+        _captureFrame = false;
+
+        _ = SDL.SetRenderTarget(_renderer, _stage?.SdlTexture ?? IntPtr.Zero);
         _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Black0);
         _ = SDL.RenderClear(_renderer);
 
-        // ESQ fills the area of the guide, and a band above the time bar, with the background color.
-        var backgroundTop = timeBarY - TimeBarTopBand * scale;
-        _ = InternalSDL3.SetRenderDrawColor(_renderer, _theme.DefaultGuideBackground);
-        _ = SDL.RenderFillRect(_renderer, new SDL.FRect
-        {
-            X = Configuration.X, Y = backgroundTop, W = screenWidth, H = guideY + guideHeight - backgroundTop
-        });
+        DrawScene(timeBarX, timeBarY, guideY, guideHeight, screenWidth);
 
-        DrawRows(guideY, guideHeight, screenWidth);
-        _theme.DrawTimeBar(timeBarX, timeBarY, _timeBarLabelsStartTime!.Value, _incomingHeaderStartTime,
-            _timeBarRollProgress);
+        if (UsesStage)
+        {
+            if (capture)
+                CaptureStage();
+            SaveScheduledScreenshot();
+
+            _ = SDL.SetRenderTarget(_renderer, IntPtr.Zero);
+            if (_headless)
+                return;
+
+            _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Black0);
+            _ = SDL.RenderClear(_renderer);
+            DrawStageToWindow();
+        }
 
         if (_showLogs) DrawLogs();
         if (_showFps) DrawFps();
 
-        SaveScheduledScreenshot();
+        if (!UsesStage)
+            SaveScheduledScreenshot();
 
         _ = SDL.RenderPresent(_renderer);
+    }
+
+    // Draw the background, the ad, the rows and the time bar on the current render target.
+    private void DrawScene(float timeBarX, float timeBarY, float guideY, int guideHeight, int screenWidth)
+    {
+        var scale = Configuration.Scale;
+
+        // The area of the screen: the stage, or the canvas in the window.
+        var tv = _theme.TvPicture;
+        var scene = UsesStage
+            ? new SDL.FRect { X = 0, Y = 0, W = tv.Width, H = tv.Height }
+            : new SDL.FRect { X = Configuration.X, Y = Configuration.Y, W = screenWidth, H = Configuration.RenderedHeight };
+
+        // ESQ fills the screen below a band above the time bar with the background color.
+        var backgroundTop = timeBarY - TimeBarTopBand * scale;
+        _ = InternalSDL3.SetRenderDrawColor(_renderer, _theme.DefaultGuideBackground);
+        _ = SDL.RenderFillRect(_renderer, new SDL.FRect
+        {
+            X = scene.X, Y = backgroundTop, W = scene.W, H = scene.Y + scene.H - backgroundTop
+        });
+
+        if (_ads != null)
+        {
+            var adArea = _theme.AdArea;
+            _ads.Draw(_renderer,
+                new SDL.FRect { X = scene.X, Y = scene.Y, W = scene.W, H = backgroundTop - scene.Y },
+                new SDL.FRect
+                {
+                    X = Configuration.X + adArea.X * scale,
+                    Y = Configuration.Y + adArea.Y * scale,
+                    W = adArea.W * scale,
+                    H = adArea.H * scale
+                });
+        }
+
+        DrawRows(guideY, guideHeight, screenWidth);
+        _theme.DrawTimeBar(timeBarX, timeBarY, _timeBarLabelsStartTime!.Value, _incomingHeaderStartTime,
+            _timeBarRollProgress);
     }
 
     // Move the scroll by the time since the last frame, then update the time bar roll and remove
@@ -446,7 +746,7 @@ public class ScrollingGuideRunner : IDisposable
     // Save the screenshots that the command line options ask for, then stop the guide after the last one.
     private void SaveScheduledScreenshot()
     {
-        if (_options.ScreenshotPath == null || _runTime.Elapsed.TotalSeconds < _nextScreenshotSeconds)
+        if (_options.ScreenshotPath == null || GuideTime.TotalSeconds < _nextScreenshotSeconds)
             return;
 
         if (_options.ScreenshotCount <= 1)
@@ -485,7 +785,7 @@ public class ScrollingGuideRunner : IDisposable
     // The number of scaled pixels to scroll in this frame. It depends on the time, not on the frame rate.
     private int GetScrollStep()
     {
-        var now = _runTime.Elapsed;
+        var now = GuideTime;
         var elapsed = now - _lastScrollTime;
         _lastScrollTime = now;
 
@@ -496,7 +796,9 @@ public class ScrollingGuideRunner : IDisposable
         var seconds = Math.Min(elapsed.TotalSeconds, 0.1);
         _scrollRemainder += seconds * _theme.ScrollPixelsPerSecond * Configuration.Scale;
 
-        var step = (int)_scrollRemainder;
+        // A step of the stream clock moves the scroll by 1 pixel, but a float can give 0.99999. A small tolerance
+        // keeps each step at 1 pixel, so that the scroll does not stop for one picture and then move 2 pixels.
+        var step = (int)(_scrollRemainder + 0.001);
         _scrollRemainder -= step;
         return step;
     }
@@ -523,8 +825,8 @@ public class ScrollingGuideRunner : IDisposable
                     rows.Current.PauseDone = true;
 
                 _scrollOffset = rowTop;
-                _pauseEndTime = _runTime.Elapsed + row.Pause;
-                _logger.LogInformation("Scroll paused for {Seconds} s at {Time:0.00} s", row.Pause.TotalSeconds, _runTime.Elapsed.TotalSeconds);
+                _pauseEndTime = GuideTime + row.Pause;
+                _logger.LogInformation("Scroll paused for {Seconds} s at {Time:0.00} s", row.Pause.TotalSeconds, GuideTime.TotalSeconds);
                 _scrollRemainder = 0;
                 return;
             }
@@ -558,7 +860,7 @@ public class ScrollingGuideRunner : IDisposable
                 {
                     if (_timeBarLabelsStartTime != row.HeaderStartTime)
                         _logger.LogInformation("Time bar labels rolled to {Time:h:mm tt} at {Seconds:0.00} s",
-                            row.HeaderStartTime, _runTime.Elapsed.TotalSeconds);
+                            row.HeaderStartTime, GuideTime.TotalSeconds);
 
                     _timeBarLabelsStartTime = row.HeaderStartTime;
                 }
@@ -725,8 +1027,9 @@ public class ScrollingGuideRunner : IDisposable
 
         var lineHeight = _fontManager.FontConfigurations[FiraCodeFontKey].PointSize * Configuration.Scale;
         var (width, height) = _fpsTexture.Size;
+        var bottom = UsesStage ? Configuration.WindowHeight : Configuration.RenderedHeight;
         _ = SDL.RenderTexture(_renderer, _fpsTexture.SdlTexture, IntPtr.Zero,
-            new SDL.FRect { X = 0, Y = Configuration.RenderedHeight - lineHeight, W = width, H = height });
+            new SDL.FRect { X = 0, Y = bottom - lineHeight, W = width, H = height });
     }
 
     // Make the log textures again when a new line is logged.
@@ -769,7 +1072,15 @@ public class ScrollingGuideRunner : IDisposable
 
     public void Dispose()
     {
+        foreach (var registration in _signalRegistrations)
+            registration.Dispose();
+
+        // Stop the stream first: it asks the guide for pictures.
+        _stream?.Dispose();
+        _music?.Dispose();
         _listingsLoader?.Dispose();
+        _ads?.Dispose();
+        _stage?.Dispose();
 
         while (_rows.TryDequeue(out var row))
             row.Dispose();
@@ -786,7 +1097,10 @@ public class ScrollingGuideRunner : IDisposable
 
         TTF.Quit();
         SDL.DestroyRenderer(_renderer);
-        SDL.DestroyWindow(_window);
+        if (_window != IntPtr.Zero)
+            SDL.DestroyWindow(_window);
+        if (_headlessSurface != IntPtr.Zero)
+            SDL.DestroySurface(_headlessSurface);
         SDL.Quit();
     }
 }
