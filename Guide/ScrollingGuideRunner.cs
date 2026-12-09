@@ -139,7 +139,7 @@ public class ScrollingGuideRunner : IDisposable
 
         _logger = logger;
         _fontManager = new FontManager(logger);
-        _theme = new EsquireGuideThemeProvider(_logger);
+        _theme = new EsquireGuideThemeProvider(_logger, options.Aspect);
         _currentFullscreenMode = _theme.DefaultFullscreenMode;
         _containedLineLogger = ContainedLineLoggerProvider.Logger;
     }
@@ -221,7 +221,7 @@ public class ScrollingGuideRunner : IDisposable
         {
             var streaming = _options.StreamPort != null;
             _window = SDL.CreateWindow("Guide",
-                streaming ? tv.AreaHeight * 4 / 3 : _theme.DefaultWindowWidth,
+                streaming ? (int)Math.Round(tv.AreaHeight * tv.AspectRatio) : _theme.DefaultWindowWidth,
                 streaming ? tv.AreaHeight : _theme.DefaultWindowHeight,
                 SDL.WindowFlags.HighPixelDensity | SDL.WindowFlags.InputFocus |
                 (streaming ? SDL.WindowFlags.Resizable : 0));
@@ -359,6 +359,7 @@ public class ScrollingGuideRunner : IDisposable
             PictureWidth = tv.Width,
             PictureHeight = tv.Height,
             Crop = GetStreamCrop(),
+            AspectRatio = tv.AspectRatio,
             Filter = _options.StreamFilter,
             Encoder = StreamEncoder.Choose(_options.StreamCodec, _options.StreamEncoder, _logger),
             FfmpegFilter = _options.StreamFfmpegFilter
@@ -395,7 +396,7 @@ public class ScrollingGuideRunner : IDisposable
         _stream!.Submit(_stagePixels);
     }
 
-    // With the stage, the window shows the part of the stage that the stream shows, in a 4:3 picture.
+    // With the stage, the window shows the part of the stage that the stream shows, at the aspect ratio of the TV.
     private void SetWindowSize()
     {
         if (_window == IntPtr.Zero)
@@ -411,7 +412,7 @@ public class ScrollingGuideRunner : IDisposable
         _logger.LogInformation(@"[Window] Window Size: {Width} x {Height}", width, height);
     }
 
-    // Draw the stage to the window, as large as the window permits, in a 4:3 picture.
+    // Draw the stage to the window, as large as the window permits, at the aspect ratio of the TV.
     private void DrawStageToWindow()
     {
         var tv = _theme.TvPicture;
@@ -422,8 +423,9 @@ public class ScrollingGuideRunner : IDisposable
 
         float windowWidth = Configuration.WindowWidth;
         float windowHeight = Configuration.WindowHeight;
-        var height = Math.Min(windowHeight, windowWidth * 3 / 4);
-        var width = height * 4 / 3;
+        var aspectRatio = (float)tv.AspectRatio;
+        var height = Math.Min(windowHeight, windowWidth / aspectRatio);
+        var width = height * aspectRatio;
 
         _ = SDL.RenderTexture(_renderer, _stage!.SdlTexture, source, new SDL.FRect
         {

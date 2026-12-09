@@ -1,4 +1,5 @@
 using System.Globalization;
+using Guide.Core.SDL;
 using Guide.Streaming;
 
 namespace Guide;
@@ -30,6 +31,9 @@ public class RunnerOptions
 
     // The number of seconds to wait before the screenshot.
     public double ScreenshotDelaySeconds { get; init; } = 3;
+
+    // The shape of the guide: 4:3 as ESQ, or 16:9 with wider columns.
+    public GuideAspect Aspect { get; init; } = GuideAspect.Standard;
 
     // Run without a window, until Ctrl-C.
     public bool Headless { get; init; }
@@ -68,6 +72,7 @@ public class RunnerOptions
         var screenshotInterval = 0.1;
         DateTime? startTime = null;
         var headless = false;
+        var aspect = GuideAspect.Standard;
         int? streamPort = null;
         var streamName = defaults.StreamName;
         var streamFilter = VideoFilter.None;
@@ -110,6 +115,14 @@ public class RunnerOptions
                     break;
                 case "--screenshot-delay":
                     screenshotDelay = ParseDouble(option, Value(), 0);
+                    break;
+                case "--aspect":
+                    aspect = Value() switch
+                    {
+                        "4:3" => GuideAspect.Standard,
+                        "16:9" => GuideAspect.Wide,
+                        var other => throw new ArgumentException($"--aspect is 4:3 or 16:9, not {other}."),
+                    };
                     break;
                 case "--headless":
                     headless = true;
@@ -191,6 +204,7 @@ public class RunnerOptions
             ScreenshotCount = screenshotCount,
             ScreenshotIntervalSeconds = screenshotInterval,
             StartTime = startTime,
+            Aspect = aspect,
             Headless = headless,
             StreamPort = streamPort,
             StreamName = streamName,

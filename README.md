@@ -30,7 +30,8 @@ You can also set the server address in the `GUIDE_CHANNELS_DVR` environment vari
 - `--time <date and time>`: Start the clock at this time, for example `2020-11-01T15:00:22`.
 - `--screenshot-count <number>`: Save this number of screenshots, and then quit. The names get a number, for example `sample-000.png`.
 - `--screenshot-interval <seconds>`: The time between two screenshots of a series. The default is 0.1 seconds.
-- `--headless`: Run without a window, until Ctrl-C or SIGTERM. Use it with `--stream`. With `--screenshot`, the screenshot is the 768 by 480 picture of ESQ.
+- `--aspect 4:3|16:9`: The shape of the guide. `4:3` (the default) is the shape of ESQ. `16:9` makes each column 4/3 as wide, and keeps the size of the text and the rows. See [Widescreen](#widescreen).
+- `--headless`: Run without a window, until Ctrl-C or SIGTERM. Use it with `--stream`. With `--screenshot`, the screenshot is the 768 by 480 picture of ESQ. With `--aspect 16:9`, the picture is 1024 by 480.
 - `--ads <directory>`: Show the images of the directory as ads in the top half of the screen. See [Ads](#ads).
 - `--ad-seconds <seconds>`: The time that each ad shows. The default is 180 seconds, as on ESQ.
 - `--stream <port>`: Stream the guide as a TV channel on this HTTP port. See [Stream the guide](#stream-the-guide).
@@ -90,6 +91,16 @@ The optional file `ads.json` in the directory sets the resolution, the fit and t
 | `background` | a color, for example `#000044` | The color around the image and behind its transparent pixels. The default is the navy of the logos of Prevue. |
 | `skip` | `true` | Leave the file out. |
 
+### Widescreen
+With `--aspect 16:9`, the guide is for a 16:9 TV:
+
+- Each column is 4/3 as wide as on ESQ. The channel column is 192 pixels wide, the first two program columns are 229 pixels wide, and the last column is 277 pixels wide.
+- The text, the arrows, the bevels and the height of the rows do not change. A wide column holds more text before the text wraps.
+- The ads stay 640 pixels wide, in the center of the grid.
+- The window is 947 by 436 pixels. The stage is 1024 by 480 pixels. The stream is 854 by 480 pixels: 432 rows of the area of a TV in a 768 by 432 area, with black borders.
+
+`dotnet run --project Guide/Guide.csproj -- --aspect 16:9 --sample`
+
 ### Stream the guide
 The guide can stream its picture as a live HLS video, for example as a custom channel of Channels DVR. The stream needs ffmpeg on the `PATH`. On a Mac with Homebrew, use `brew install ffmpeg`.
 
@@ -97,7 +108,7 @@ The guide can stream its picture as a live HLS video, for example as a custom ch
 
 - `http://<this host>:8091/stream.m3u8` is the stream.
 - `http://<this host>:8091/channels.m3u` is a playlist of one channel. In Channels DVR, add it as a custom channel source of the type M3U playlist.
-- The stream is 640 by 480 pixels, at 29.97 pictures each second, with H.264 video and AAC sound.
+- The stream is 640 by 480 pixels, at 29.97 pictures each second, with H.264 video and AAC sound. With `--aspect 16:9`, the stream is 854 by 480 pixels.
 - The stream shows the part of the picture of ESQ that a TV of the time showed. A TV hid about 5% of the picture at each edge. So the stream shows 432 of the 480 rows, and the 4:3 width of those rows (672 of 768 pixels). Each row stays one row of the stream. The area becomes 576 by 432 pixels in the middle of the 640 by 480 picture, with black borders.
 - In headless mode, the stream sets the clock of the guide. The guide moves 1 pixel in each picture of the stream, so the scroll is smooth.
 - The first segment of the stream comes about 4 seconds after the start.
@@ -108,7 +119,7 @@ The stream uses the method of the stream of the `esquire` repository. These opti
 
 - `--stream-name <name>`: The name of the channel in `channels.m3u`. The default is `Guide`.
 - `--stream-filter <filters>`: Make the picture look like the picture of an old TV. Put a comma between two filters. `composite` gives the colors of an NTSC composite signal: colors bleed into their neighbors, and fine detail becomes rainbow colors that crawl. `scanlines[=<strength>]` makes every second row darker. The strength is from 0 (no change) to 1 (black), and the default is 0.5. `none` is no filter, the default.
-- `--stream-crop tv|full`: `tv` (the default) shows the area of a TV. `full` shows all the 768 by 480 picture.
+- `--stream-crop tv|full`: `tv` (the default) shows the area of a TV. `full` shows all the 768 by 480 picture (1024 by 480 with `--aspect 16:9`).
 - `--stream-crop-shift <pixels>`: Move the area of a TV to the right (or to the left with a negative number).
 - `--stream-audio <path>`: Play music in the stream: an M3U playlist, a text file with one audio file on each line, or a directory of audio files. The files play in a loop. A file that does not play leaves the loop. The music plays only in the stream, not on the speakers of the computer.
 - `--stream-audio-gap <seconds>`: Put silence between two songs. The default is 0.

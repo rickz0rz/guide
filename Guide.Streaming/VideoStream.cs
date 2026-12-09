@@ -30,6 +30,9 @@ public sealed record StreamSettings
     /// <summary>The part of the picture that a TV shows, or null for all the picture.</summary>
     public StreamCrop? Crop { get; init; }
 
+    /// <summary>The shape of the stream: 4 / 3 gives 640 by 480 pictures, and 16 / 9 gives 854 by 480 pictures.</summary>
+    public double AspectRatio { get; init; } = 4.0 / 3;
+
     public VideoFilter Filter { get; init; } = VideoFilter.None;
 
     /// <summary>The video encoder, or null for H.264 with the best encoder of the host.</summary>
@@ -47,14 +50,15 @@ public sealed record StreamSettings
 /// </summary>
 /// <remarks>
 /// <para>
-/// The stream has 29.97 pictures each second, as NTSC video, in a 640 by 480 picture. A thread of the stream keeps the
+/// The stream has 29.97 pictures each second, as NTSC video, in a picture that is 480 rows high. A 4:3 picture is 640
+/// pixels wide, and a 16:9 picture is 854 pixels wide (see <see cref="OutputWidth"/>). A thread of the stream keeps the
 /// clock. For each picture, it asks the guide for a picture (see <see cref="WaitForFrameRequest"/>), and the guide
 /// sends it with <see cref="Submit"/>. If the picture does not come in time, the stream sends the last picture again.
 /// </para>
 /// <para>
 /// With a crop, the stream shows the part of the picture that a TV of the time showed. Each row of that area stays
-/// one row of the stream. The area gets the width of a 4:3 picture with those rows, and black borders fill the rest of
-/// the 640 by 480 picture. The pixels of ESQ are narrower than square pixels, so the area becomes narrower.
+/// one row of the stream. The area gets the width of a picture of the aspect ratio with those rows, and black borders
+/// fill the rest of the picture. The pixels of ESQ are narrower than square pixels, so the area becomes narrower.
 /// </para>
 /// <para>
 /// For each picture, the stream takes the sound of 1/29.97 second from the <see cref="MusicQueue"/>. The sound goes to
@@ -63,7 +67,6 @@ public sealed record StreamSettings
 /// </remarks>
 public sealed class VideoStream : IDisposable
 {
-    public const int OutputWidth = 640;
     public const int OutputHeight = 480;
     public const double FramesPerSecond = 30000 / 1001.0;
     private const string PlaylistName = "stream.m3u8";
@@ -122,7 +125,7 @@ public sealed class VideoStream : IDisposable
             "-f", "s16le", "-ar", MusicQueue.SampleRate.ToString(), "-ac", "2",
             "-i", $"tcp://127.0.0.1:{((IPEndPoint)_audioPort.LocalEndpoint).Port}",
             "-map", "0:v", "-map", "1:a",
-            "-vf", VideoFilterGraph(settings.PictureHeight, settings.Crop, settings.FfmpegFilter),
+            "-vf", VideoFilterGraph(settings.PictureHeight, settings.Crop, settings.FfmpegFilter, settings.AspectRatio),
             // The stream ends with the pictures, so that ffmpeg stops when the guide stops, also when it is killed.
             "-shortest",
             .. StreamEncoder.ShortestBuffer(),
@@ -157,22 +160,29 @@ public sealed class VideoStream : IDisposable
     }
 
     /// <summary>
-    /// The ffmpeg filter graph from the picture of the guide to the 640 by 480 picture of the stream: the crop of a TV,
-    /// the filter of the options, and the scale.
+    /// The width of the stream for an aspect ratio, as an even number: 640 for 4 / 3, and 854 for 16 / 9.
     /// </summary>
-    internal static string VideoFilterGraph(int pictureHeight, StreamCrop? crop, string? ffmpegFilter)
+    public static int OutputWidth(double aspectRatio) => (int)Math.Round(OutputHeight * aspectRatio / 2) * 2;
+
+    /// <summary>
+    /// The ffmpeg filter graph from the picture of the guide to the picture of the stream: the crop of a TV, the filter
+    /// of the options, and the scale.
+    /// </summary>
+    internal static string VideoFilterGraph(int pictureHeight, StreamCrop? crop, string? ffmpegFilter,
+        double aspectRatio = 4.0 / 3)
     {
         var extra = ffmpegFilter != null ? ffmpegFilter + "," : "";
+        var outputWidth = OutputWidth(aspectRatio);
         if (crop is not { } area)
-            return $"{extra}scale={OutputWidth}:{OutputHeight}:flags=lanczos,setsar=1";
+            return $"{extra}scale={outputWidth}:{OutputHeight}:flags=lanczos,setsar=1";
 
-        // Each row of the area stays one row of the stream (432 of 480 rows). The 4:3 width of those rows is
-        // narrower than the area, because the pixels of ESQ are narrower than square pixels.
+        // Each row of the area stays one row of the stream (432 of 480 rows). The width of those rows at the aspect
+        // ratio is narrower than the area, because the pixels of ESQ are narrower than square pixels.
         var innerHeight = Math.Min(OutputHeight, (int)Math.Round(area.Height * (double)OutputHeight / pictureHeight)) & ~1;
-        var innerWidth = (int)Math.Round(innerHeight * 4.0 / 3) & ~1;
+        var innerWidth = Math.Min(outputWidth, (int)Math.Round(innerHeight * aspectRatio)) & ~1;
         return $"crop={area.Width}:{area.Height}:{area.X}:{area.Y},{extra}" +
                $"scale={innerWidth}:{innerHeight}:flags=lanczos," +
-               $"pad={OutputWidth}:{OutputHeight}:{(OutputWidth - innerWidth) / 2}:{(OutputHeight - innerHeight) / 2},setsar=1";
+               $"pad={outputWidth}:{OutputHeight}:{(outputWidth - innerWidth) / 2}:{(OutputHeight - innerHeight) / 2},setsar=1";
     }
 
     /// <summary>The number of samples (of each channel) of picture <paramref name="frame"/>: 1601 or 1602.</summary>
