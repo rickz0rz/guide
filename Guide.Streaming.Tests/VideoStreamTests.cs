@@ -14,6 +14,20 @@ public class VideoStreamTests
     }
 
     [Fact]
+    public void WideTvCropGivesA16By9Picture()
+    {
+        var graph = VideoStream.VideoFilterGraph(480, new StreamCrop(84, 30, 896, 432), null, 16.0 / 9);
+
+        Assert.Equal("crop=896:432:84:30,scale=768:432:flags=lanczos,pad=854:480:43:24,setsar=1", graph);
+    }
+
+    [Fact]
+    public void WideFullCropScalesAllThePictureTo854By480()
+    {
+        Assert.Equal("scale=854:480:flags=lanczos,setsar=1", VideoStream.VideoFilterGraph(480, null, null, 16.0 / 9));
+    }
+
+    [Fact]
     public void FullCropScalesAllThePicture()
     {
         Assert.Equal("scale=640:480:flags=lanczos,setsar=1", VideoStream.VideoFilterGraph(480, null, null));

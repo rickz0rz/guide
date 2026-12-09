@@ -12,10 +12,17 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
 {
     private const string EsquireGuideFontName = "PrevueGrid";
 
-    private const int ChannelColumnWidth = 144;
-    private const int StandardColumnWidth = 172;
-    private const int LastColumnWidth = StandardColumnWidth + 36;
-    private static readonly int[] ProgramColumnWidths = [StandardColumnWidth, StandardColumnWidth, LastColumnWidth];
+    // The widths of the columns of ESQ. The last column is wider than the other program columns.
+    private const int EsqChannelColumnWidth = 144;
+    private const int EsqProgramColumnWidth = 172;
+    private const int EsqLastColumnExtraWidth = 36;
+
+    // A wide guide makes the columns 4 / 3 as wide: the width of a 16:9 picture divided by the width of a 4:3
+    // picture with the same height. All other sizes (text, arrows, bevels, rows) do not change.
+    private const double WideColumnScale = 4.0 / 3;
+
+    // The background on each side of the grid.
+    private const int CanvasMargin = 10;
     private const int SingleArrowWidth = 16;
     private const int DoubleArrowWidth = 24;
     private const int BevelMargin = Frame.BevelSize + 1;
@@ -29,15 +36,16 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
     private const int FullRowMaximumLines = 20;
     private const int FirstLineTop = 24 - FontBaseline;
     private const int CellTextLeft = 6;
-    // Measured on ESQ: the left edges of the right arrows in the grid, and the top of all arrows in a cell.
-    private const int SingleRightArrowX = 635;
-    private const int DoubleRightArrowX = 629;
+    // Measured on ESQ: the left edges of the right arrows are 25 and 31 pixels to the left of the end of 3 program
+    // columns of standard width (x = 635 and 629). The top of all arrows in a cell is at 6.
+    private const int SingleRightArrowInset = 25;
+    private const int DoubleRightArrowInset = 31;
     private const int ArrowTop = 6;
-    private const int ChannelTextCenter = 90;
     private const int ChannelNumberTop = 24 - FontBaseline;
     private const int CallSignTop = 48 - FontBaseline;
     private const int HeaderTextTop = 25 - FontBaseline;
-    private const int ClockLeft = 44;
+    // ESQ formats the clock at x = 44, that is, 46 pixels to the left of the center of the channel text.
+    private const int ClockCenterOffset = 46;
 
     // The source centers the labels in 172 pixels and adds 2. The screenshot of ESQ shows them
     // 5 pixels more to the right, so use the measured value.
@@ -54,8 +62,7 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
 
     private const string StandByMessage = "Please Stand By for your Local Listings.  ER007";
     private const int StandByMessageLeft = 36;
-    private const int StandByMessageAreaWidth = 624;
-    private const int StandByMessageMaximumWidth = 612;
+    private const int StandByMessageMargin = 12;
 
     public int GuideHeight => 172;
     public int TimeBarGap => 2;
@@ -66,6 +73,24 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
     public int StandardRowHeight => 56;
     public int TimeBarHeight => 34;
     public int GridWidth => ChannelColumnWidth + ProgramColumnWidths.Sum();
+
+    private readonly GuideAspect _aspect;
+    private int ChannelColumnWidth { get; }
+    private int StandardColumnWidth { get; }
+    private int[] ProgramColumnWidths { get; }
+
+    // ESQ centers the channel number and the call sign on x = 90 of the 144 pixels of the channel column.
+    private int ChannelTextCenter => ChannelColumnWidth * 5 / 8;
+    private int ClockLeft => ChannelTextCenter - ClockCenterOffset;
+
+    // The end of 3 program columns of standard width. ESQ wraps the text of a full row at this width.
+    private int ProgramsTextRight => ChannelColumnWidth + ProgramColumnWidths.Length * StandardColumnWidth;
+    private int SingleRightArrowX => ProgramsTextRight - SingleRightArrowInset;
+    private int DoubleRightArrowX => ProgramsTextRight - DoubleRightArrowInset;
+
+    // ESQ centers the stand-by message in the 624 pixels that start at x = 36, and cuts it at 612 pixels.
+    private int StandByMessageAreaWidth => ProgramsTextRight - StandByMessageLeft;
+    private int StandByMessageMaximumWidth => StandByMessageAreaWidth - StandByMessageMargin;
 
     private nint _renderer;
 
@@ -78,9 +103,18 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
     private Texture? _clockTexture;
     private string? _clockText;
 
-    public EsquireGuideThemeProvider(ILogger logger)
+    public EsquireGuideThemeProvider(ILogger logger, GuideAspect aspect = GuideAspect.Standard)
     {
         _logger = logger;
+        _aspect = aspect;
+
+        var scale = aspect == GuideAspect.Wide ? WideColumnScale : 1;
+        int Widen(int width) => (int)Math.Round(width * scale);
+        ChannelColumnWidth = Widen(EsqChannelColumnWidth);
+        StandardColumnWidth = Widen(EsqProgramColumnWidth);
+        ProgramColumnWidths =
+            [StandardColumnWidth, StandardColumnWidth, StandardColumnWidth + Widen(EsqLastColumnExtraWidth)];
+
         _fontManager = new FontManager(logger);
         _fontSizeManager = new FontSizeManager(_fontManager[EsquireGuideFontName]);
     }
@@ -91,19 +125,26 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
     }
 
     public SDL3.SDL.Color DefaultGuideBackground => Colors.Blue51;
-    public int DefaultWindowWidth => 716;
+    public int DefaultWindowWidth => GridWidth + 2 * CanvasMargin;
     public int DefaultWindowHeight => 436;
     public FullscreenMode DefaultFullscreenMode => FullscreenMode.Letterbox;
 
     // Measured on ESQ (docs/prevue-ads.png in the esquire repository): a logo is 640 pixels wide and 220 rows high.
-    // Its top is 24 rows from the top of the screen, and its center is the center of the grid.
-    public SDL3.SDL.Rect AdArea => new() { X = 38, Y = 6, W = 640, H = 220 };
+    // Its top is 24 rows from the top of the screen, and its center is the center of the grid. A wide guide does not
+    // make the logo wider.
+    public SDL3.SDL.Rect AdArea => new() { X = (DefaultWindowWidth - 640) / 2, Y = 6, W = 640, H = 220 };
 
     // The Amiga picture of ESQ is 768 by 480 pixels. The time bar of ESQ starts at (66, 246), and the time bar of the
     // canvas starts at (10, 228), so the canvas starts at (56, 18). A TV shows 432 of the 480 rows, and the 4:3
     // width of those rows (672 pixels, because a pixel is 22 / 26 of a square pixel). The center of that area is
     // 34 pixels to the left of the center of a standard screen, as in the stream of the esquire repository.
-    public TvPicture TvPicture => new(768, 480, 56, 18, 64, 30, 672, 432);
+    //
+    // The wide picture is 4 / 3 as wide (1024 pixels), and the area that a TV shows is 4 / 3 as wide (896 pixels). As
+    // in the 4:3 picture, the area starts 2 pixels to the left of the grid, and the canvas starts 10 pixels to the left
+    // of the grid.
+    public TvPicture TvPicture => _aspect == GuideAspect.Wide
+        ? new(1024, 480, 76, 18, 84, 30, 896, 432, 16.0 / 9)
+        : new(768, 480, 56, 18, 64, 30, 672, 432, 4.0 / 3);
 
     private string GetLineText(Program program)
     {
@@ -178,9 +219,9 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
         };
     }
 
-    private static int ColumnX(int column) => ChannelColumnWidth + ProgramColumnWidths.Take(column).Sum();
+    private int ColumnX(int column) => ChannelColumnWidth + ProgramColumnWidths.Take(column).Sum();
 
-    private static int ColumnsWidth(int firstColumn, int lastColumn) =>
+    private int ColumnsWidth(int firstColumn, int lastColumn) =>
         ProgramColumnWidths.Skip(firstColumn).Take(lastColumn - firstColumn + 1).Sum();
 
     private static ArrowType GetArrow(TimeSpan timeOutsideGrid) => timeOutsideGrid.TotalMinutes switch
@@ -238,8 +279,9 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
 
             var cell = new ProgramCell(firstColumn, lastProgramColumn, leftArrow, rightArrow, []);
 
-            // ESQ wraps the text at 172 pixels per column, less 12. On the first two lines, the arrows
-            // also take space. Only a program that fills all the columns can have more than 2 lines.
+            // ESQ wraps the text at the width of a standard column (172 pixels) per column, less 12. On the first
+            // two lines, the arrows also take space. Only a program that fills all the columns can have more than
+            // 2 lines.
             var wrapWidth = StandardColumnWidth * cell.ColumnCount - 12;
 
             // The outline and the shadow of our TrueType text go 2 pixels past the advance of the
@@ -270,7 +312,6 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
             _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Blue85);
             _ = SDL3.SDL.RenderClear(_renderer);
 
-            // The channel number and the call sign are centered on x = 90.
             DrawCenteredText(channelListing.ChannelNumber, Colors.Yellow, ChannelTextCenter, ChannelNumberTop,
                 ChannelColumnWidth);
             DrawCenteredText(channelListing.CallSign, Colors.Yellow, ChannelTextCenter, CallSignTop,
@@ -424,7 +465,7 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
     // Make the clock texture again when the time on the clock changes.
     private void PrepareClock(DateTime now)
     {
-        // ESQ formats the clock with "%2d:%02d:%02d" at x = 44. A one-digit hour has a space before it.
+        // ESQ formats the clock with "%2d:%02d:%02d". A one-digit hour has a space before it.
         var hour = now.Hour % 12 == 0 ? 12 : now.Hour % 12;
         var clockText = $"{hour}:{now:mm}:{now:ss}";
         if (_clockTexture != null && _clockText == clockText)
@@ -471,7 +512,7 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
         return timeBarTexture;
     }
 
-    // ESQ centers each label in 172 pixels, also in the last column, which is wider.
+    // ESQ centers each label in a standard column (172 pixels), also in the last column, which is wider.
     private void DrawHeaderLabels(DateTime firstColumnStartTime)
     {
         for (var column = 0; column < ProgramColumnWidths.Length; column++)
@@ -494,7 +535,7 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
             _ = InternalSDL3.SetRenderDrawColor(_renderer, Colors.Blue85);
             _ = SDL3.SDL.RenderClear(_renderer);
 
-            // Measured on ESQ: the date is centered in 3 * 172 pixels, with no offset.
+            // Measured on ESQ: the date is centered in 3 standard columns (3 * 172 pixels), with no offset.
             DrawText(date, Colors.Yellow, ChannelColumnWidth + (programsWidth - TextWidth(date)) / 2f, HeaderTextTop);
 
             Frame.DrawBevel(_renderer, new SDL3.SDL.Rect { X = 0, Y = 0, W = ChannelColumnWidth, H = TimeBarHeight });
@@ -514,7 +555,7 @@ public class EsquireGuideThemeProvider : IGuideThemeProvider, IDisposable
     ];
 
     // ESQ (_NEWGRID_DrawAwaitingListingsMessage): one bevel frame across the full grid, with the
-    // message on one line. The message is centered in the 624 pixels that start at x = 36.
+    // message on one line.
     private Texture GenerateStandByTexture()
     {
         var rowTexture = new Texture(_renderer, GridWidth, StandardRowHeight);
